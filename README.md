@@ -1,4 +1,4 @@
-# clientweb
+# CLIentWeb
 
 ClientWeb is a desktop terminal/browser workspace built around Chromium 156
 through CEF. Its embedded Blink engine renders ordinary CSS, images,
