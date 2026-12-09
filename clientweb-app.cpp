@@ -18,9 +18,15 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_menu_model.h"
 #include "include/cef_render_handler.h"
+#include "include/cef_cookie.h"
 #include "include/cef_request_context.h"
 #include "include/cef_request_handler.h"
+#include "include/cef_resource_request_handler.h"
+#include "include/cef_values.h"
 #include "include/cef_task.h"
+#include "include/cef_navigation_entry.h"
+#include "include/cef_ssl_status.h"
+#include "include/cef_x509_certificate.h"
 #include "include/cef_unresponsive_process_callback.h"
 
 #include <dlfcn.h>
@@ -32,6 +38,7 @@
 #include <cstdarg>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -186,6 +193,22 @@ struct ClientWeb {
     bool debug_hover_is_link = false;
     std::vector<DownloadInfo *> downloads;
     std::vector<BrowserSubtab *> browser_tabs;
+
+    // Pane-level browsing policies toggled by `clientweb` commands.
+    bool opt_block_cookies = false;
+    bool opt_block_trackers = false;
+    bool opt_block_javascript = false;
+    bool opt_block_popups = false;
+    bool opt_https_only = false;
+    bool opt_disable_webrtc = false;
+    bool reader_mode_active = false;
+    std::string opt_user_agent;
+    struct LiveDownload {
+        CefRefPtr<CefDownloadItem> item;
+        CefRefPtr<CefDownloadItemCallback> callback;
+        std::string name;
+    };
+    std::map<guint32, LiveDownload> live_downloads;
 };
 
 struct ClientWebWindow {
@@ -223,6 +246,8 @@ struct ClientWebWindow {
     bool delete_when_closed = false;
     bool private_window = false;
     bool embedded = false;
+    // Most-recent-first stack of closed tabs (uri, private) for reopen-tab.
+    std::deque<std::pair<std::string, bool>> closed_tabs;
 };
 
 struct DownloadInfo {
@@ -257,6 +282,8 @@ class ClientWebCefView final : public CefClient,
                                public CefRenderHandler,
                                public CefContextMenuHandler,
                                public CefRequestHandler,
+                               public CefResourceRequestHandler,
+                               public CefCookieAccessFilter,
                                public CefDownloadHandler {
 public:
     explicit ClientWebCefView(GtkWidget *widget,
@@ -400,6 +427,30 @@ public:
                            CefRefPtr<CefDownloadItem> download_item,
                            CefRefPtr<CefDownloadItemCallback> callback) override;
 
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+        CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+        CefRefPtr<CefRequest> request, bool is_navigation, bool is_download,
+        const CefString &request_initiator,
+        bool &disable_default_handling) override;
+    ReturnValue OnBeforeResourceLoad(
+        CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+        CefRefPtr<CefRequest> request,
+        CefRefPtr<CefCallback> callback) override;
+    CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(
+        CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+        CefRefPtr<CefRequest> request) override;
+    bool CanSendCookie(CefRefPtr<CefBrowser> browser,
+                       CefRefPtr<CefFrame> frame,
+                       CefRefPtr<CefRequest> request,
+                       const CefCookie &cookie) override;
+    bool CanSaveCookie(CefRefPtr<CefBrowser> browser,
+                       CefRefPtr<CefFrame> frame,
+                       CefRefPtr<CefRequest> request,
+                       CefRefPtr<CefResponse> response,
+                       const CefCookie &cookie) override;
+
+    bool SaveScreenshotPng(const std::string &path);
+
 private:
     std::atomic<int> width_{1};
     std::atomic<int> height_{1};
@@ -414,6 +465,8 @@ private:
     int frame_height_ = 0;
     IMPLEMENT_REFCOUNTING(ClientWebCefView);
 };
+
+static std::string trim(const gchar *text);
 
 class ClientWebCefApp final : public CefApp,
                               public CefBrowserProcessHandler {
@@ -441,6 +494,25 @@ public:
             "OptimizationGuideModelDownloading");
         if (!g_getenv("CLIENTWEB_DEBUG"))
             command_line->AppendSwitchWithValue("log-level", "3");
+        // Persisted `proxy`/`user-agent` pane commands apply on next launch.
+        const std::string data_dir =
+            std::string(g_get_user_data_dir()) + "/clientweb";
+        gchar *proxy = nullptr;
+        if (g_file_get_contents((data_dir + "/proxy.txt").c_str(), &proxy,
+                                nullptr, nullptr)) {
+            const std::string value = trim(proxy);
+            if (!value.empty() && value != "none")
+                command_line->AppendSwitchWithValue("proxy-server", value);
+            g_free(proxy);
+        }
+        gchar *agent = nullptr;
+        if (g_file_get_contents((data_dir + "/user-agent.txt").c_str(), &agent,
+                                nullptr, nullptr)) {
+            const std::string value = trim(agent);
+            if (!value.empty())
+                command_line->AppendSwitchWithValue("user-agent", value);
+            g_free(agent);
+        }
     }
 
 private:
@@ -614,7 +686,7 @@ static void set_window_title(ClientWebWindow *owner, const gchar *title)
     if (!owner || !title)
         return;
     const gchar *display_title = owner->embedded
-        ? "terminal9-CLIentWeb 2.2" : title;
+        ? "terminal9-CLIentWeb 2.3" : title;
     gtk_window_set_title(GTK_WINDOW(owner->window), display_title);
     if (owner->header_bar)
         gtk_header_bar_set_title(GTK_HEADER_BAR(owner->header_bar),
@@ -1704,6 +1776,8 @@ void ClientWebCefView::CreateBrowser()
     CefBrowserSettings settings;
     settings.background_color = CefColorSetARGB(255, 255, 255, 255);
     settings.windowless_frame_rate = 60;
+    if (owner_ && owner_->opt_block_javascript)
+        settings.javascript = STATE_DISABLED;
     const bool created = CefBrowserHost::CreateBrowser(
         window_info, this, "about:blank", settings, nullptr, context);
     if (!created)
@@ -1770,6 +1844,100 @@ void ClientWebCefView::SetZoomLevel(gdouble level)
     zoom_level_ = level;
     if (browser)
         browser->GetHost()->SetZoomLevel(std::log(level) / std::log(1.2));
+}
+
+// Hostname substrings treated as trackers/ads when block-trackers is on.
+static const char *kTrackerHosts[] = {
+    "google-analytics.", "googletagmanager.", "doubleclick.net",
+    "googlesyndication.", "googleadservices.", "connect.facebook.net",
+    "graph.facebook.", "ads.yahoo.", "advertising.com",
+    "scorecardresearch.", "quantserve.", "hotjar.", "mixpanel.",
+    "segment.io", "cdn.taboola.", "amazon-adsystem.", "ads-twitter.",
+    "bat.bing.", "clarity.ms", "matomo.", "piwik.",
+};
+
+static bool is_tracker_url(const std::string &url)
+{
+    for (const char *host : kTrackerHosts)
+        if (url.find(host) != std::string::npos)
+            return true;
+    return false;
+}
+
+static bool is_local_url(const std::string &url)
+{
+    return url.find("http://localhost") == 0 ||
+           url.find("http://127.") == 0 ||
+           url.find("http://[::1]") == 0 ||
+           url.find("http://192.168.") == 0 ||
+           url.find("http://10.") == 0;
+}
+
+CefRefPtr<CefResourceRequestHandler>
+ClientWebCefView::GetResourceRequestHandler(
+    CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>,
+    bool, bool, const CefString &, bool &)
+{
+    return (owner_ && (owner_->opt_block_trackers ||
+                       owner_->opt_https_only ||
+                       !owner_->opt_user_agent.empty()))
+               ? CefRefPtr<CefResourceRequestHandler>(this)
+               : nullptr;
+}
+
+CefResourceRequestHandler::ReturnValue
+ClientWebCefView::OnBeforeResourceLoad(
+    CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+    CefRefPtr<CefRequest> request, CefRefPtr<CefCallback>)
+{
+    if (!owner_ || !request)
+        return RV_CONTINUE;
+    const std::string url = request->GetURL().ToString();
+    if (owner_->opt_block_trackers && is_tracker_url(url))
+        return RV_CANCEL;
+    if (owner_->opt_https_only && url.rfind("http://", 0) == 0 &&
+        !is_local_url(url))
+        request->SetURL("https://" + url.substr(7));
+    if (!owner_->opt_user_agent.empty())
+        request->SetHeaderByName("User-Agent", owner_->opt_user_agent, true);
+    return RV_CONTINUE;
+}
+
+CefRefPtr<CefCookieAccessFilter> ClientWebCefView::GetCookieAccessFilter(
+    CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>)
+{
+    return (owner_ && owner_->opt_block_cookies)
+               ? CefRefPtr<CefCookieAccessFilter>(this)
+               : nullptr;
+}
+
+bool ClientWebCefView::CanSendCookie(CefRefPtr<CefBrowser>,
+                                     CefRefPtr<CefFrame>,
+                                     CefRefPtr<CefRequest>, const CefCookie &)
+{
+    return !(owner_ && owner_->opt_block_cookies);
+}
+
+bool ClientWebCefView::CanSaveCookie(CefRefPtr<CefBrowser>,
+                                     CefRefPtr<CefFrame>,
+                                     CefRefPtr<CefRequest>,
+                                     CefRefPtr<CefResponse>, const CefCookie &)
+{
+    return !(owner_ && owner_->opt_block_cookies);
+}
+
+bool ClientWebCefView::SaveScreenshotPng(const std::string &path)
+{
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (frame_.empty() || frame_width_ <= 0 || frame_height_ <= 0)
+        return false;
+    cairo_surface_t *surface = cairo_image_surface_create_for_data(
+        frame_.data(), CAIRO_FORMAT_ARGB32, frame_width_, frame_height_,
+        frame_width_ * 4);
+    const cairo_status_t status = cairo_surface_write_to_png(
+        surface, path.c_str());
+    cairo_surface_destroy(surface);
+    return status == CAIRO_STATUS_SUCCESS;
 }
 
 void ClientWebCefView::Resize(int width, int height)
@@ -2048,6 +2216,14 @@ void ClientWebCefView::OnLoadEnd(CefRefPtr<CefBrowser>,
   }, true);
 })();
 )JS", frame->GetURL(), 0);
+        if (owner_ && owner_->opt_disable_webrtc)
+            frame->ExecuteJavaScript(
+                "try{Object.defineProperty(window,'RTCPeerConnection',"
+                "{value:undefined});Object.defineProperty(window,"
+                "'webkitRTCPeerConnection',{value:undefined});"
+                "Object.defineProperty(window,'RTCDataChannel',"
+                "{value:undefined});}catch(e){}",
+                frame->GetURL(), 0);
         queue_cef_ui_event(this, 3);
     }
 }
@@ -2435,10 +2611,9 @@ bool ClientWebCefView::OnBeforePopup(
     const CefPopupFeatures &, CefWindowInfo &, CefRefPtr<CefClient> &,
     CefBrowserSettings &, CefRefPtr<CefDictionaryValue> &, bool *)
 {
-    if (!owner_ || !user_gesture || target_url.empty())
+    if (!owner_ || !user_gesture || target_url.empty() ||
+        owner_->opt_block_popups)
         return true;
-    const bool private_mode = owner_->private_window ||
-        owner_->private_mode_persistent || owner_->private_mode;
     g_main_context_invoke(
         nullptr,
         [](gpointer data) -> gboolean {
@@ -2632,10 +2807,27 @@ static gboolean show_cef_download_status(gpointer data)
 
 void ClientWebCefView::OnDownloadUpdated(
     CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
-    CefRefPtr<CefDownloadItemCallback>)
+    CefRefPtr<CefDownloadItemCallback> callback)
 {
     if (!owner_ || !item)
         return;
+    {
+        auto &entry = owner_->live_downloads[item->GetId()];
+        entry.item = item;
+        entry.callback = callback;
+        entry.name = item->GetSuggestedFileName().ToString();
+        if (entry.name.empty())
+            entry.name = item->GetFullPath().ToString();
+        // prune finished entries once the session list grows
+        if (owner_->live_downloads.size() > 50)
+            for (auto it = owner_->live_downloads.begin();
+                 it != owner_->live_downloads.end(); ++it)
+                if (it->second.item->IsComplete() ||
+                    it->second.item->IsCanceled()) {
+                    owner_->live_downloads.erase(it);
+                    break;
+                }
+    }
     std::string message;
     if (item->IsComplete())
         message = "Download complete: " + item->GetFullPath().ToString();
@@ -4200,6 +4392,400 @@ static void unhide_browser_preserving_page(ClientWeb *app)
     gtk_widget_grab_focus(app->terminal);
 }
 
+static ClientWebCefView *command_cef_view(ClientWeb *app)
+{
+    return app && app->web_view ? cef_view_state(app->web_view) : nullptr;
+}
+
+static std::string command_tab_label(ClientWeb *tab)
+{
+    const gchar *text = tab && tab->tab_title ?
+        gtk_label_get_text(GTK_LABEL(tab->tab_title)) : "";
+    return text && *text ? text : "Terminal";
+}
+
+static std::string downloads_dir()
+{
+    gchar *dir = g_build_filename(g_get_home_dir(), "Downloads", nullptr);
+    std::string path = dir ? dir : "";
+    g_free(dir);
+    g_mkdir_with_parents(path.c_str(), 0700);
+    return path;
+}
+
+static void persist_clientweb_setting(const gchar *filename,
+                                      const std::string &value)
+{
+    const std::string dir =
+        std::string(g_get_user_data_dir()) + "/clientweb";
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    const std::string path = dir + "/" + filename;
+    if (value.empty() || value == "none")
+        g_unlink(path.c_str());
+    else
+        g_file_set_contents(path.c_str(), value.c_str(), -1, nullptr);
+}
+
+static std::string handle_clientweb_command(ClientWeb *app,
+                                            const std::string &name,
+                                            const std::string &arg)
+{
+    if (!app || app->closing)
+        return "ERR\tPane is closing.\n";
+    ClientWebWindow *owner = app->owner;
+    GtkNotebook *notebook = GTK_NOTEBOOK(owner->notebook);
+    const std::string no_page = "ERR\tNo page loaded in this pane.\n";
+
+    // ---------------- tabs & windows ----------------
+    if (name == "next-tab" || name == "prev-tab") {
+        const gint count = gtk_notebook_get_n_pages(notebook);
+        if (count < 2)
+            return "ERR\tOnly one tab is open.\n";
+        const gint step = name == "next-tab" ? 1 : -1;
+        gtk_notebook_set_current_page(
+            notebook,
+            (gtk_notebook_get_current_page(notebook) + step + count) % count);
+        return "OK\n";
+    }
+    if (name == "list-tabs") {
+        std::string out = "OK\t";
+        for (ClientWeb *tab : owner->tabs) {
+            std::string line = std::to_string(tab->tab_id) + "  " +
+                command_tab_label(tab) +
+                (tab == app ? "  (current)" : "") + "\n";
+            out += line;
+        }
+        return out;
+    }
+    if (name == "switch-tab") {
+        if (arg.empty())
+            return "ERR\tUsage: switch-tab <id> — see list-tabs.\n";
+        const guint id = static_cast<guint>(g_ascii_strtoull(arg.c_str(),
+                                                           nullptr, 10));
+        for (ClientWeb *tab : owner->tabs) {
+            if (tab->tab_id == id) {
+                const gint page = gtk_notebook_page_num(notebook, tab->page);
+                if (page >= 0)
+                    gtk_notebook_set_current_page(notebook, page);
+                return "OK\n";
+            }
+        }
+        return "ERR\tNo tab with id " + arg + ".\n";
+    }
+    if (name == "reopen-tab") {
+        if (owner->closed_tabs.empty())
+            return "ERR\tNo closed tab to reopen.\n";
+        const auto entry = owner->closed_tabs.front();
+        owner->closed_tabs.pop_front();
+        create_tab(owner, entry.first.c_str(), entry.second);
+        return "OK\n";
+    }
+    if (name == "duplicate-tab") {
+        const gchar *uri = app->web_view ?
+            app->webkit->get_uri(app->web_view) : nullptr;
+        create_tab(owner, uri && *uri ? uri : nullptr,
+                   app->private_mode || app->private_mode_persistent ||
+                   app->private_window);
+        return "OK\n";
+    }
+    if (name == "new-window") {
+        create_child_window(app, false, nullptr);
+        return "OK\n";
+    }
+    if (name == "private-window") {
+        create_child_window(app, true, nullptr);
+        return "OK\n";
+    }
+    if (name == "fullscreen") {
+        toggle_window_fullscreen(owner);
+        return "OK\n";
+    }
+
+    // ---------------- page view ----------------
+    ClientWebCefView *view = command_cef_view(app);
+    if (name == "zoom-in" || name == "zoom-out" || name == "zoom-reset") {
+        if (!view)
+            return no_page;
+        gdouble level = view->GetZoomLevel();
+        if (name == "zoom-reset")
+            level = 1.0;
+        else if (name == "zoom-in")
+            level = std::min(5.0, level * 1.25);
+        else
+            level = std::max(0.25, level / 1.25);
+        view->SetZoomLevel(level);
+        return "OK\tZoom " + std::to_string(static_cast<int>(level * 100)) +
+               "%\n";
+    }
+    if (name == "find") {
+        if (!view || !view->browser)
+            return no_page;
+        if (arg.empty()) {
+            view->browser->GetHost()->StopFinding(true);
+            return "OK\tFind cleared.\n";
+        }
+        view->browser->GetHost()->Find(CefString(arg), true, false, false);
+        return "OK\n";
+    }
+    if (name == "print") {
+        if (!view || !view->browser)
+            return no_page;
+        view->browser->GetHost()->Print();
+        return "OK\n";
+    }
+    if (name == "save-page") {
+        if (!view || !view->browser)
+            return no_page;
+        std::string base = app->webkit->get_title(app->web_view);
+        for (char &c : base)
+            if (!std::isalnum(static_cast<unsigned char>(c)) &&
+                c != '-' && c != '_')
+                c = '_';
+        if (base.empty())
+            base = "page";
+        const std::string path = downloads_dir() + "/" + base + ".pdf";
+        CefPdfPrintSettings settings;
+        view->browser->GetHost()->PrintToPDF(path, settings, nullptr);
+        return "OK\tSaving " + path + "\n";
+    }
+    if (name == "view-source") {
+        if (!view || !view->browser || !view->browser->GetMainFrame())
+            return no_page;
+        view->browser->GetMainFrame()->ViewSource();
+        return "OK\n";
+    }
+    if (name == "screenshot") {
+        if (!view)
+            return no_page;
+        const std::string path = downloads_dir() + "/clientweb-" +
+            std::to_string(g_get_real_time() / 1000) + ".png";
+        if (!view->SaveScreenshotPng(path))
+            return "ERR\tNo rendered frame to capture yet.\n";
+        return "OK\tSaved " + path + "\n";
+    }
+    if (name == "reader-mode") {
+        if (!view || !view->browser || !view->browser->GetMainFrame())
+            return no_page;
+        CefRefPtr<CefFrame> frame = view->browser->GetMainFrame();
+        if (app->reader_mode_active) {
+            frame->ExecuteJavaScript(
+                "var s=document.getElementById('cw-reader-style');"
+                "if(s)s.remove();",
+                frame->GetURL(), 0);
+            app->reader_mode_active = false;
+            return "OK\tReader mode off.\n";
+        }
+        frame->ExecuteJavaScript(R"JS(
+var s=document.createElement('style');s.id='cw-reader-style';
+s.textContent='body{max-width:44em!important;margin:2em auto!important;'+
+'background:#fbf9f4!important;color:#222!important;line-height:1.65!important}'+
+'nav,header,footer,aside,[class*="sidebar"],[role="navigation"],'+
+'[class*="advert"],[id*="advert"],iframe{display:none!important}'+
+'img{max-width:100%!important;height:auto!important}';
+document.head.appendChild(s);
+)JS", frame->GetURL(), 0);
+        app->reader_mode_active = true;
+        return "OK\tReader mode on.\n";
+    }
+    if (name == "copy-url") {
+        if (!view)
+            return no_page;
+        const gchar *uri = app->webkit->get_uri(app->web_view);
+        if (!uri || !*uri)
+            return no_page;
+        gtk_clipboard_set_text(
+            gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), uri, -1);
+        return "OK\tCopied " + std::string(uri) + "\n";
+    }
+    if (name == "mute" || name == "unmute") {
+        if (!view || !view->browser)
+            return no_page;
+        const bool mute = name == "mute";
+        view->browser->GetHost()->SetAudioMuted(mute);
+        return std::string("OK\tAudio ") + (mute ? "muted." : "unmuted.") +
+               "\n";
+    }
+
+    // ---------------- privacy & storage ----------------
+    if (name == "clear-cache") {
+        if (!view || !view->browser)
+            return no_page;
+        view->browser->GetHost()->ExecuteDevToolsMethod(
+            0, "Network.clearBrowserCache", CefDictionaryValue::Create());
+        return "OK\tCache cleared.\n";
+    }
+    if (name == "clear-cookies") {
+        CefRefPtr<CefCookieManager> manager =
+            CefCookieManager::GetGlobalManager(nullptr);
+        if (manager)
+            manager->DeleteCookies("", "", nullptr);
+        return "OK\tCookies deleted.\n";
+    }
+    if (name == "clear-storage") {
+        if (!view || !view->browser || !view->browser->GetMainFrame())
+            return no_page;
+        CefRefPtr<CefFrame> frame = view->browser->GetMainFrame();
+        frame->ExecuteJavaScript(
+            "try{localStorage.clear();sessionStorage.clear();}catch(e){}",
+            frame->GetURL(), 0);
+        return "OK\tSite storage cleared.\n";
+    }
+    if (name == "clear-session") {
+        CefRefPtr<CefCookieManager> manager =
+            CefCookieManager::GetGlobalManager(nullptr);
+        if (manager)
+            manager->DeleteCookies("", "", nullptr);
+        if (view && view->browser) {
+            CefRefPtr<CefFrame> frame = view->browser->GetMainFrame();
+            if (frame)
+                frame->ExecuteJavaScript(
+                    "try{localStorage.clear();sessionStorage.clear();}"
+                    "catch(e){}",
+                    frame->GetURL(), 0);
+            view->browser->Reload();
+        }
+        return "OK\tSession data cleared; page reloading.\n";
+    }
+    if (name == "block-cookies" || name == "block-trackers" ||
+        name == "block-javascript" || name == "block-popups" ||
+        name == "https-only" || name == "disable-webrtc") {
+        bool *flag = name == "block-cookies"    ? &app->opt_block_cookies
+                   : name == "block-trackers"   ? &app->opt_block_trackers
+                   : name == "block-javascript" ? &app->opt_block_javascript
+                   : name == "block-popups"     ? &app->opt_block_popups
+                   : name == "https-only"       ? &app->opt_https_only
+                                                : &app->opt_disable_webrtc;
+        *flag = !*flag;
+        std::string note = name + (*flag ? ": on" : ": off");
+        if (*flag && name == "block-javascript")
+            note += " (applies to new tabs and windows)";
+        if (*flag && name == "disable-webrtc")
+            note += " (applies to newly loaded pages)";
+        return "OK\t" + note + "\n";
+    }
+    if (name == "permissions") {
+        auto onoff = [](bool v) { return v ? "on " : "off"; };
+        std::string out = "OK\t";
+        out += "block-cookies    " + std::string(onoff(app->opt_block_cookies)) + "\n";
+        out += "block-trackers   " + std::string(onoff(app->opt_block_trackers)) + "\n";
+        out += "block-javascript " + std::string(onoff(app->opt_block_javascript)) + "\n";
+        out += "block-popups     " + std::string(onoff(app->opt_block_popups)) + "\n";
+        out += "https-only       " + std::string(onoff(app->opt_https_only)) + "\n";
+        out += "disable-webrtc   " + std::string(onoff(app->opt_disable_webrtc)) + "\n";
+        out += "user-agent       " + (app->opt_user_agent.empty() ?
+                                      "(default)" : app->opt_user_agent) + "\n";
+        return out;
+    }
+    if (name == "proxy") {
+        if (arg.empty() || arg == "status") {
+            gchar *contents = nullptr;
+            const std::string path =
+                std::string(g_get_user_data_dir()) + "/clientweb/proxy.txt";
+            if (g_file_get_contents(path.c_str(), &contents, nullptr,
+                                    nullptr)) {
+                const std::string v = trim(contents);
+                g_free(contents);
+                return "OK\tProxy: " + v +
+                       " (applies on next launch)\n";
+            }
+            return "OK\tNo proxy configured.\n";
+        }
+        persist_clientweb_setting("proxy.txt", arg);
+        return "OK\tProxy set to " + arg + " (applies on next launch)\n";
+    }
+    if (name == "user-agent") {
+        if (arg.empty() || arg == "default") {
+            app->opt_user_agent.clear();
+            persist_clientweb_setting("user-agent.txt", "");
+            return "OK\tUser-Agent reset to default.\n";
+        }
+        app->opt_user_agent = arg;
+        persist_clientweb_setting("user-agent.txt", arg);
+        return "OK\tUser-Agent set to " + arg + "\n";
+    }
+
+    if (name == "certificate") {
+        if (!view || !view->browser)
+            return no_page;
+        CefRefPtr<CefNavigationEntry> entry =
+            view->browser->GetHost()->GetVisibleNavigationEntry();
+        const gchar *uri = app->webkit->get_uri(app->web_view);
+        const std::string url = uri ? uri : "";
+        if (url.rfind("https:", 0) != 0)
+            return "ERR\tNot an HTTPS page (" +
+                   (url.empty() ? "no address" : url) + ")\n";
+        if (entry && entry->GetSSLStatus()) {
+            CefRefPtr<CefSSLStatus> ssl = entry->GetSSLStatus();
+            CefRefPtr<CefX509Certificate> cert = ssl->GetX509Certificate();
+            if (cert) {
+                std::string out = "OK\tCertificate for " +
+                    cert->GetSubject()->GetDisplayName().ToString() + "\n";
+                out += "Issued by: " +
+                    cert->GetIssuer()->GetDisplayName().ToString() + "\n";
+                CefTime start, expiry;
+                cef_time_from_basetime(cert->GetValidStart(), &start);
+                cef_time_from_basetime(cert->GetValidExpiry(), &expiry);
+                char when[64];
+                g_snprintf(when, sizeof when, "%04d-%02d-%02d",
+                           start.year, start.month, start.day_of_month);
+                out += std::string("Valid from: ") + when;
+                g_snprintf(when, sizeof when, "%04d-%02d-%02d",
+                           expiry.year, expiry.month, expiry.day_of_month);
+                out += std::string("  to: ") + when + "\n";
+                return out;
+            }
+        }
+        return "OK\t" + url + " (certificate details unavailable)\n";
+    }
+
+    // ---------------- downloads ----------------
+    if (name == "downloads") {
+        if (app->live_downloads.empty())
+            return "OK\tNo downloads yet.\n";
+        std::string out = "OK\t";
+        for (auto &entry : app->live_downloads) {
+            const auto &d = entry.second;
+            if (!d.item)
+                continue;
+            std::string state = d.item->IsInProgress()
+                ? (d.item->IsPaused() ? "paused" : "downloading")
+                : d.item->IsComplete() ? "complete"
+                : d.item->IsCanceled() ? "canceled" : "interrupted";
+            out += std::to_string(entry.first) + "  " + state + "  " +
+                   std::to_string(std::max(0, d.item->GetPercentComplete())) +
+                   "%  " + (d.name.empty() ?
+                            d.item->GetFullPath().ToString() : d.name) + "\n";
+        }
+        return out;
+    }
+    if (name == "download") {
+        if (arg.empty())
+            return "ERR\tUsage: download <url>\n";
+        if (!view || !view->browser)
+            return no_page;
+        view->browser->GetHost()->StartDownload(arg);
+        return "OK\tStarting download: " + arg + "\n";
+    }
+    if (name == "cancel-download" || name == "pause-download" ||
+        name == "resume-download") {
+        for (auto &entry : app->live_downloads) {
+            const auto &d = entry.second;
+            if (!d.item || !d.item->IsInProgress() || !d.callback)
+                continue;
+            if (name == "cancel-download")
+                d.callback->Cancel();
+            else if (name == "pause-download")
+                d.callback->Pause();
+            else
+                d.callback->Resume();
+            return "OK\t" + name + ": " + d.name + "\n";
+        }
+        return "ERR\tNo download in progress.\n";
+    }
+
+    return "ERR\tUnknown clientweb command: " + name + "\n";
+}
+
 static gboolean on_socket_incoming(GSocketService *, GSocketConnection *connection,
                                    GObject *, gpointer data)
 {
@@ -4269,6 +4855,18 @@ static gboolean on_socket_incoming(GSocketService *, GSocketConnection *connecti
             send_socket_reply(socket, "OK\n");
         } else if (request == "__CLIENTWEB_BOOKMARK_ADD__") {
             send_socket_reply(socket, current_bookmark_reply(app));
+        } else if (request == "__CLIENTWEB_INFO__") {
+            send_socket_reply(socket, current_bookmark_reply(app));
+        } else if (request.rfind("__CLIENTWEB_CMD__\t", 0) == 0) {
+            const std::string rest =
+                request.substr(std::string("__CLIENTWEB_CMD__\t").size());
+            const auto sep = rest.find('\t');
+            const std::string name =
+                sep == std::string::npos ? rest : rest.substr(0, sep);
+            const std::string arg =
+                sep == std::string::npos ? "" : rest.substr(sep + 1);
+            send_socket_reply(socket,
+                              handle_clientweb_command(app, name, arg));
         } else if (request.empty()) {
             show_browser(app);
             gtk_widget_show(app->address);
@@ -4367,6 +4965,21 @@ static void close_tab(ClientWeb *app)
     if (owner->tabs.size() <= 1) {
         destroy_owner_window(owner);
         return;
+    }
+
+    // Record for `reopen-tab` before the pane is torn down.
+    {
+        std::string uri = app->web_view ?
+            (app->webkit->get_uri(app->web_view) ?: "") : "";
+        if (uri.empty())
+            uri = app->requested_uri;
+        if (!uri.empty()) {
+            owner->closed_tabs.emplace_front(
+                uri, app->private_mode || app->private_mode_persistent ||
+                     app->private_window);
+            if (owner->closed_tabs.size() > 10)
+                owner->closed_tabs.pop_back();
+        }
     }
 
     const gint page_number =
@@ -5049,16 +5662,32 @@ static bool window_level_key_press(ClientWebWindow *owner, GdkEventKey *event)
         return TRUE;
     }
     const bool browser_visible = gtk_widget_get_visible(app->browser_page);
-    if (browser_visible && (event->state & GDK_MOD1_MASK) &&
-        event->keyval == GDK_KEY_Left) {
-        if (app->webkit->can_go_back(app->web_view))
-            app->webkit->go_back(app->web_view);
+    if ((event->state & GDK_MOD1_MASK) &&
+        !(event->state & GDK_CONTROL_MASK) &&
+        (event->keyval == GDK_KEY_Left ||
+         event->keyval == GDK_KEY_Right)) {
+        GtkNotebook *notebook = GTK_NOTEBOOK(owner->notebook);
+        const gint count = gtk_notebook_get_n_pages(notebook);
+        if (count > 1) {
+            const gint step =
+                event->keyval == GDK_KEY_Right ? 1 : -1;
+            gtk_notebook_set_current_page(
+                notebook,
+                (gtk_notebook_get_current_page(notebook) + step + count) %
+                    count);
+        }
         return TRUE;
     }
-    if (browser_visible && (event->state & GDK_MOD1_MASK) &&
-        event->keyval == GDK_KEY_Right) {
-        if (app->webkit->can_go_forward(app->web_view))
+    if (browser_visible && (event->state & GDK_CONTROL_MASK) &&
+        !(event->state & GDK_MOD1_MASK) &&
+        (event->keyval == GDK_KEY_Left ||
+         event->keyval == GDK_KEY_Right)) {
+        if (event->keyval == GDK_KEY_Left) {
+            if (app->webkit->can_go_back(app->web_view))
+                app->webkit->go_back(app->web_view);
+        } else if (app->webkit->can_go_forward(app->web_view)) {
             app->webkit->go_forward(app->web_view);
+        }
         return TRUE;
     }
     const bool control = (event->state & GDK_CONTROL_MASK) != 0;
@@ -5701,7 +6330,20 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
                                         static_cast<unsigned>(getpid()),
                                         app->owner->window_id, app->tab_id);
     static const gchar rc_contents[] =
-        "if [ -r \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n"
+        // Load the same plugin environment as a regular Terminal9 pane so
+        // this pane's 9help appends whatever plugins are loaded here; our
+        // pane-specific helpers below then override the overlapping names.
+        "_t9rc=\n"
+        "for _t9f in \"$TERMINAL9_RESOURCE_ROOT/shell/terminal9.bashrc\" \\\n"
+        "           \"$TERMINAL9_RESOURCE_ROOT/terminal9.bashrc\" \\\n"
+        "           \"$TERMINAL9_SOURCE_ROOT/shell/terminal9.bashrc\" \\\n"
+        "           /usr/share/terminal9/terminal9.bashrc \\\n"
+        "           \"$HOME/.local/share/terminal9/terminal9.bashrc\"; do\n"
+        "  [[ -f $_t9f ]] && { _t9rc=$_t9f; break; }\n"
+        "done\n"
+        "if [[ -n $_t9rc ]]; then . \"$_t9rc\"\n"
+        "elif [ -r \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n"
+        "unset _t9rc _t9f\n"
         "_CLIENTWEB_SAVED_HISTFILE=$HISTFILE\n"
         // Private panes keep command history in memory for the session but
         // pin HISTFILE to /dev/null so nothing is ever written to disk; the
@@ -5859,13 +6501,17 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
         "journalctl() { command clientweb journalctl \"$@\"; }\n"
         "systemctl() { command clientweb systemctl \"$@\"; }\n"
         // ble.sh gives the pane the same autosuggest/line-editing feel as
-        // Terminal9 itself when a copy is available.
+        // Terminal9 itself when a copy is available. Skip it when the
+        // Terminal9 rc above already attached ble — a second attach makes
+        // blesh show its [ble: reload] notice.
+        "if [[ -z ${BLE_VERSION-} ]]; then\n"
         "for _blesh in \"${TERMINAL9_RESOURCE_ROOT:-/usr/share/terminal9}/blesh/ble.sh\" \\\n"
         "              /usr/share/terminal9/blesh/ble.sh \\\n"
-        "              \"$HOME/CascadeProjects/terminal9-2.8.10/shell/blesh/ble.sh\"; do\n"
+        "              \"$HOME/CascadeProjects/terminal9-2.8.11/shell/blesh/ble.sh\"; do\n"
         "  [[ -f $_blesh ]] && { source \"$_blesh\"; break; }\n"
         "done\n"
         "unset _blesh\n"
+        "fi\n"
         // Suggest only what the pane's own command history contains; the
         // default source list also has \"syntax\", which completes command
         // and file names (e.g. .bash_logout). core-complete must be imported
@@ -5934,10 +6580,87 @@ static GtkWidget *make_terminal_page(ClientWeb *app)
                             app->socket_path ? app->socket_path : "", TRUE);
     envv = g_environ_setenv(envv, "CLIENTWEB_PRIVATE_MODE",
                             app->private_mode ? "1" : "0", TRUE);
+    // Same default as a regular Terminal9 pane: TERMINAL9_HISTORY_BIN drives
+    // the history-unlock prompt and the encrypted-history session.
+    if (!g_environ_getenv(envv, "TERMINAL9_HISTORY_BIN")) {
+        const char *hist_bin = g_environ_getenv(envv, "TERMINAL9_BIN");
+        g_autofree gchar *self = g_file_read_link("/proc/self/exe", nullptr);
+        g_autofree gchar *base =
+            self ? g_path_get_basename(self) : nullptr;
+        g_autofree gchar *repo_bin = g_build_filename(
+            g_get_home_dir(), "CascadeProjects", "terminal9-2.8.11",
+            "terminal9", nullptr);
+        if (!hist_bin || !*hist_bin) {
+            if (base && g_str_has_prefix(base, "terminal9"))
+                hist_bin = self;
+            else if (g_file_test("/usr/bin/terminal9",
+                                 G_FILE_TEST_IS_EXECUTABLE))
+                hist_bin = "/usr/bin/terminal9";
+            else if (g_file_test(repo_bin, G_FILE_TEST_IS_EXECUTABLE))
+                hist_bin = repo_bin;
+        }
+        if (hist_bin && *hist_bin)
+            envv = g_environ_setenv(envv, "TERMINAL9_HISTORY_BIN",
+                                    hist_bin, TRUE);
+    }
     envv = g_environ_setenv(envv, "PATH", path.c_str(), TRUE);
-    vte_terminal_spawn_async(
+    // Same default as a regular Terminal9 pane: run the shell under the
+    // network launcher (/usr/libexec/terminal9-network/launch) when the
+    // broker is installed — the pane registers with the broker (cgroup
+    // policy + TERMINAL9_MODE_SOCK for 9netns / terminal9-networkctl)
+    // and is handed a lease pipe on fd 3 so the broker releases it when
+    // the pane dies. Fall back to a direct shell otherwise.
+    const gchar *launcher = g_getenv("TERMINAL9_LAUNCHER");
+    if (!launcher || !*launcher)
+        launcher = "/usr/libexec/terminal9-network/launch";
+    gboolean wrapped =
+        g_file_test(launcher, G_FILE_TEST_IS_REGULAR) &&
+        g_file_test("/run/terminal9-network/control", G_FILE_TEST_EXISTS);
+    gchar *argv_net[] = {const_cast<gchar *>("/usr/bin/python3"),
+                         const_cast<gchar *>("-I"),
+                         const_cast<gchar *>(launcher),
+                         const_cast<gchar *>(shell),
+                         const_cast<gchar *>("--rcfile"),
+                         app->bash_rc_path,
+                         const_cast<gchar *>("-i"), nullptr};
+    if (!app->bash_rc_path)
+        argv_net[4] = nullptr;
+    gchar **use_argv = argv;
+    int fd_array[1];
+    int child_fd = 3;
+    int *fds = nullptr;
+    int n_fds = 0;
+    int *map_fds = nullptr;
+    int n_map = 0;
+    int lease[2];
+    if (wrapped && pipe2(lease, O_CLOEXEC) == 0) {
+        int lease_child = fcntl(lease[0], F_DUPFD_CLOEXEC, 0);
+        if (lease_child >= 0) {
+            use_argv = argv_net;
+            fd_array[0] = lease_child;
+            fds = fd_array;
+            n_fds = 1;
+            map_fds = &child_fd;
+            n_map = 1;
+            int *keep = g_new(int, 2);
+            keep[0] = lease[0];
+            keep[1] = lease[1];
+            g_signal_connect(app->terminal, "destroy",
+                             G_CALLBACK(+[](GtkWidget *, gpointer data) {
+                                 int *lf = static_cast<int *>(data);
+                                 close(lf[0]);
+                                 close(lf[1]);
+                                 g_free(lf);
+                             }), keep);
+        } else {
+            close(lease[0]);
+            close(lease[1]);
+        }
+    }
+    vte_terminal_spawn_with_fds_async(
         VTE_TERMINAL(app->terminal), VTE_PTY_DEFAULT, g_get_home_dir(),
-        argv, envv, G_SPAWN_DEFAULT, nullptr, nullptr, nullptr, -1,
+        use_argv, envv, fds, n_fds, map_fds, n_map,
+        G_SPAWN_DEFAULT, nullptr, nullptr, nullptr, -1,
         nullptr, nullptr, nullptr);
     g_strfreev(envv);
 
@@ -6673,8 +7396,8 @@ void destroy_native_window_widget(GtkWidget *, gpointer data)
 const Terminal9NativePluginV1 native_plugin {
     TERMINAL9_NATIVE_PLUGIN_ABI_VERSION,
     sizeof(Terminal9NativePluginV1),
-    "clientweb-2.2",
-    "terminal9-CLIentweb 2.2",
+    "clientweb-2.3",
+    "terminal9-CLIentweb 2.3",
     create_native_window_widget,
     destroy_native_window_widget
 };

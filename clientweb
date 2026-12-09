@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 
-VERSION = "2.2"
+VERSION = "2.3"
 SEARCH_URL = "https://duckduckgo.com/?"
 DEFAULT_HOMEPAGE = "https://terminal9.neocities.org"
 SUPPORTED_SCHEMES = {"http", "https", "ftp", "file"}
@@ -242,6 +242,71 @@ def request_current_app(message):
             return connection.recv(4096).decode("utf-8", errors="replace").strip()
     except OSError:
         return None
+
+
+def send_pane_command(name, arguments=None):
+    """Forward a clientweb pane command to the app over its socket."""
+    arg = " ".join(arguments or [])
+    message = ("__CLIENTWEB_CMD__\t" + name + "\t" + arg +
+               "\n").encode("utf-8")
+    response = request_current_app(message)
+    if response is None:
+        print(f"clientweb: {name} is only available inside its terminal.",
+              file=sys.stderr)
+        return 1
+    status, separator, details = response.partition("\t")
+    if status == "OK":
+        if details:
+            print(details)
+        return 0
+    print(details or f"clientweb: {name} failed", file=sys.stderr)
+    return 1
+
+
+# Commands forwarded to the pane over __CLIENTWEB_CMD__ (app-side handler
+# dispatches by name). Values are help lines.
+PANE_COMMANDS = {
+    "next-tab":         "Switch to the next tab",
+    "prev-tab":         "Switch to the previous tab",
+    "reopen-tab":       "Restore a closed tab",
+    "list-tabs":        "List all open tabs",
+    "switch-tab":       "Switch to a specific tab: switch-tab <id>",
+    "duplicate-tab":    "Duplicate the current tab",
+    "new-window":       "Open a new browser window",
+    "private-window":   "Open a private browsing window",
+    "fullscreen":       "Toggle fullscreen mode",
+    "zoom-in":          "Increase page magnification",
+    "zoom-out":         "Decrease page magnification",
+    "zoom-reset":       "Reset magnification",
+    "find":             "Search within the page: find <text>",
+    "print":            "Print the current page",
+    "save-page":        "Save the current page to ~/Downloads as PDF",
+    "view-source":      "Display HTML source code",
+    "screenshot":       "Capture the page to ~/Downloads as PNG",
+    "reader-mode":      "Toggle a simplified reading view",
+    "copy-url":         "Copy the current URL",
+    "mute":             "Mute page audio",
+    "unmute":           "Restore page audio",
+    "clear-cache":      "Clear cached content",
+    "clear-cookies":    "Delete cookies",
+    "clear-storage":    "Clear website storage",
+    "clear-session":    "Clear cookies/storage and reload",
+    "block-cookies":    "Toggle cookie blocking",
+    "block-trackers":   "Toggle tracking protection",
+    "block-javascript": "Toggle JavaScript",
+    "block-popups":     "Toggle pop-up blocking",
+    "https-only":       "Toggle HTTPS-only connections",
+    "certificate":      "Display TLS certificate information",
+    "permissions":      "Show per-pane permission toggles",
+    "proxy":            "Set/show proxy: proxy [server|status]",
+    "user-agent":       "Set/show browser identification: user-agent [ua|default]",
+    "disable-webrtc":   "Toggle WebRTC",
+    "downloads":        "List downloads in this pane",
+    "download":         "Download a file: download <url>",
+    "cancel-download":  "Cancel the active download",
+    "pause-download":   "Pause the active download",
+    "resume-download":  "Resume the paused download",
+}
 
 
 def add_current_bookmark():
@@ -1041,6 +1106,43 @@ def main(argv=None):
             "                                 (private windows stay private)\n"
             "  hide                          Hide browser and keep its page state\n"
             "  unhide                        Restore the hidden page\n"
+            "  next-tab / prev-tab           Switch between this window's tabs\n"
+            "  list-tabs                     List open tabs with their ids\n"
+            "  switch-tab <id>               Switch to a specific tab\n"
+            "  duplicate-tab                 Duplicate the current tab\n"
+            "  reopen-tab                    Restore a closed tab\n"
+            "  new-window                    Open a new browser window\n"
+            "  private-window                Open a private browsing window\n"
+            "  fullscreen                    Toggle fullscreen mode\n"
+            "  zoom-in / zoom-out            Increase / decrease magnification\n"
+            "  zoom-reset                    Reset magnification\n"
+            "  find <text>                   Search within the page\n"
+            "  print                         Print the current page\n"
+            "  save-page                     Save the page to ~/Downloads as PDF\n"
+            "  view-source                   Display HTML source code\n"
+            "  screenshot                    Capture the page to ~/Downloads as PNG\n"
+            "  reader-mode                   Toggle a simplified reading view\n"
+            "  copy-url                      Copy the current URL\n"
+            "  mute / unmute                 Mute / restore page audio\n"
+            "  clear-cache                   Clear cached content\n"
+            "  clear-cookies                 Delete cookies\n"
+            "  clear-storage                 Clear website storage\n"
+            "  clear-session                 Clear session data and reload\n"
+            "  block-cookies                 Toggle cookie blocking\n"
+            "  block-trackers                Toggle tracking protection\n"
+            "  block-javascript              Toggle JavaScript\n"
+            "  block-popups                  Toggle pop-up blocking\n"
+            "  https-only                    Toggle HTTPS-only connections\n"
+            "  certificate                   Show TLS certificate information\n"
+            "  permissions                   Show per-pane permission toggles\n"
+            "  proxy [server|status]         Set or show the proxy server\n"
+            "  user-agent [ua|default]       Set or reset browser identification\n"
+            "  disable-webrtc                Toggle WebRTC\n"
+            "  downloads                     List this pane's downloads\n"
+            "  download <url>                Download a file\n"
+            "  pause-download                Pause the active download\n"
+            "  resume-download               Resume the paused download\n"
+            "  cancel-download               Cancel the active download\n"
             "  exit                          Close this tab, or the window if last\n"
             "  clear                         Clear the terminal display\n"
             "  clear history                 Clear website and Bash command history\n"
@@ -1062,7 +1164,8 @@ def main(argv=None):
             "  Ctrl+Shift+O                  Restore hidden page\n"
             "  Ctrl+Shift+T                  Open a browser-only tab\n"
             "  Ctrl+Shift+U                  GTK/VTE Unicode input (not unhide)\n"
-            "  Alt+Left / Alt+Right          Back / forward\n"
+            "  Ctrl+Left / Ctrl+Right        Back / forward\n"
+            "  Alt+Left / Alt+Right          Previous / next tab\n"
             "  Ctrl++ / Ctrl+-               Zoom in / out\n"
             "  Ctrl+0                        Restore original page zoom\n"
             "  Right-click link              Open link in this tab or a new browser tab\n"
@@ -1166,6 +1269,8 @@ def main(argv=None):
                 return 2
         print("Usage: clientweb bookmarks [number]", file=sys.stderr)
         return 2
+    if arguments and arguments[0] in PANE_COMMANDS:
+        return send_pane_command(arguments[0], arguments[1:])
     args = parser.parse_args(arguments)
 
     if args.hide or args.unhide:
