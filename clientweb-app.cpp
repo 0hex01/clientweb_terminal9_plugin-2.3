@@ -39,6 +39,7 @@
 #include <vector>
 #include <limits.h>
 #include <unistd.h>
+#include <termios.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include "terminal9-native-plugin.h"
@@ -310,6 +311,7 @@ public:
     std::string uri_;
     std::string title_;
     std::string pending_uri_;
+    gdouble zoom_level_ = 1.0;
     CefRefPtr<CefUnresponsiveProcessCallback> hang_callback_;
     gint64 debug_last_wheel_log_us_ = 0;
     // GTK's popup takes focus temporarily; this must not cancel CEF's
@@ -431,6 +433,14 @@ public:
                                             resources + "/locales");
         if (!g_getenv("CLIENTWEB_ENABLE_GPU"))
             command_line->AppendSwitch("disable-gpu");
+        // Keep Chromium's stderr quiet in normal use; the windowless OSR
+        // build needs no GPU, WebGPU, or on-device-model probing.
+        command_line->AppendSwitchWithValue(
+            "disable-features",
+            "WebGPU,OnDeviceModel,OptGuideOnDeviceModel,"
+            "OptimizationGuideModelDownloading");
+        if (!g_getenv("CLIENTWEB_DEBUG"))
+            command_line->AppendSwitchWithValue("log-level", "3");
     }
 
 private:
@@ -604,7 +614,7 @@ static void set_window_title(ClientWebWindow *owner, const gchar *title)
     if (!owner || !title)
         return;
     const gchar *display_title = owner->embedded
-        ? "terminal9-CLIentWeb 2.1" : title;
+        ? "terminal9-CLIentWeb 2.2" : title;
     gtk_window_set_title(GTK_WINDOW(owner->window), display_title);
     if (owner->header_bar)
         gtk_header_bar_set_title(GTK_HEADER_BAR(owner->header_bar),
@@ -1127,6 +1137,7 @@ static constexpr int kDownloadLinkAs = MENU_ID_USER_FIRST + 4;
 static constexpr int kOpenLinkInNewTab = MENU_ID_USER_FIRST + 5;
 static constexpr int kOpenLinkInPrivateWindow = MENU_ID_USER_FIRST + 6;
 static constexpr int kCopyLinkAddress = MENU_ID_USER_FIRST + 7;
+static constexpr int kSaveVideoAs = MENU_ID_USER_FIRST + 8;
 
 struct CefGtkContextMenuItem {
     CefMenuModel::MenuItemType type = MENUITEMTYPE_NONE;
@@ -1151,6 +1162,7 @@ struct CefGtkContextMenuRequest {
     int y = 0;
     bool has_link = false;
     bool has_image = false;
+    bool has_video = false;
 };
 
 static std::vector<CefGtkContextMenuItem> snapshot_cef_menu_model(
@@ -1186,7 +1198,8 @@ static bool is_clientweb_context_command(int command_id)
            command_id == kDownloadLinkAs ||
            command_id == kOpenLinkInNewTab ||
            command_id == kOpenLinkInPrivateWindow ||
-           command_id == kCopyLinkAddress;
+           command_id == kCopyLinkAddress ||
+           command_id == kSaveVideoAs;
 }
 
 static void remove_clientweb_context_items(
@@ -1432,7 +1445,8 @@ static gboolean show_cef_gtk_context_menu(gpointer data)
     std::unique_ptr<CefGtkContextMenuRequest> request(
         static_cast<CefGtkContextMenuRequest *>(data));
     if (!request->view || !request->view->widget || !request->callback ||
-        (request->items.empty() && !request->has_link && !request->has_image)) {
+        (request->items.empty() && !request->has_link && !request->has_image &&
+         !request->has_video)) {
         respond_to_cef_context_menu(request->callback, -1);
         return G_SOURCE_REMOVE;
     }
@@ -1443,7 +1457,8 @@ static gboolean show_cef_gtk_context_menu(gpointer data)
     state->view->context_menu_visible = true;
     GtkWidget *menu = build_gtk_context_menu(request->items, state);
     const bool has_default_items = !request->items.empty();
-    if ((request->has_link || request->has_image) && has_default_items &&
+    if ((request->has_link || request->has_image || request->has_video) &&
+        has_default_items &&
         request->items.back().type != MENUITEMTYPE_SEPARATOR)
         gtk_menu_shell_append(GTK_MENU_SHELL(menu),
                               gtk_separator_menu_item_new());
@@ -1462,7 +1477,10 @@ static gboolean show_cef_gtk_context_menu(gpointer data)
         append_gtk_context_command(menu, state, kDownloadLinkAs,
                                    "Save Link As...");
     }
-    if (request->has_image)
+    if (request->has_video)
+        append_gtk_context_command(menu, state, kSaveVideoAs,
+                                   "Save Video");
+    else if (request->has_image)
         append_gtk_context_command(menu, state,
                                    kOpenImageInClientWebWindow,
                                    "Open Image in New Window");
@@ -1737,13 +1755,21 @@ void ClientWebCefView::Stop()
 
 gdouble ClientWebCefView::GetZoomLevel() const
 {
-    return browser ? browser->GetHost()->GetZoomLevel() : 0.0;
+    /* CefBrowserHost::GetZoomLevel() is only reliable on the browser UI
+     * thread and lags behind async SetZoomLevel() calls, so track the
+     * intended multiplier ourselves. */
+    return zoom_level_;
 }
 
 void ClientWebCefView::SetZoomLevel(gdouble level)
 {
+    /* CEF takes Chromium zoom levels (0.0 = 100%, factor = 1.2^level);
+     * the WebKitApi contract is a plain multiplier, so convert. */
+    if (level <= 0.0)
+        return;
+    zoom_level_ = level;
     if (browser)
-        browser->GetHost()->SetZoomLevel(level);
+        browser->GetHost()->SetZoomLevel(std::log(level) / std::log(1.2));
 }
 
 void ClientWebCefView::Resize(int width, int height)
@@ -1783,6 +1809,7 @@ void ClientWebCefView::OnAfterCreated(CefRefPtr<CefBrowser> new_browser)
 {
     browser = new_browser;
     browser->GetHost()->WasResized();
+    browser->GetHost()->SetZoomLevel(std::log(zoom_level_) / std::log(1.2));
     browser->GetHost()->Invalidate(PET_VIEW);
     if (!pending_uri_.empty()) {
         browser->GetMainFrame()->LoadURL(pending_uri_);
@@ -2274,6 +2301,9 @@ bool ClientWebCefView::RunContextMenu(
     request->items = snapshot_cef_menu_model(model);
     request->has_link = !params->GetLinkUrl().empty();
     request->has_image = !params->GetSourceUrl().empty();
+    request->has_video =
+        params->GetMediaType() == CM_MEDIATYPE_VIDEO &&
+        !params->GetSourceUrl().empty();
     remove_clientweb_context_items(request->items);
     request->x = params->GetXCoord();
     request->y = params->GetYCoord();
@@ -2297,9 +2327,11 @@ void ClientWebCefView::OnBeforeContextMenu(
 {
     const bool has_link = !params->GetLinkUrl().empty();
     const bool has_image = !params->GetSourceUrl().empty();
+    const bool has_video =
+        params->GetMediaType() == CM_MEDIATYPE_VIDEO && has_image;
     if (debug_enabled())
-        debug_log("CEF context menu tab=%u link=%d image=%d",
-                  owner_ ? owner_->tab_id : 0, has_link, has_image);
+        debug_log("CEF context menu tab=%u link=%d image=%d video=%d",
+                  owner_ ? owner_->tab_id : 0, has_link, has_image, has_video);
     if (!has_link && !has_image)
         return;
     const bool separator_added = model->AddSeparator();
@@ -2317,7 +2349,9 @@ void ClientWebCefView::OnBeforeContextMenu(
         model->AddItem(kCopyLinkAddress, "Copy Link Address");
         save_link_added = model->AddItem(kDownloadLinkAs, "Save Link As...");
     }
-    if (has_image)
+    if (has_video)
+        image_window_added = model->AddItem(kSaveVideoAs, "Save Video");
+    else if (has_image)
         image_window_added = model->AddItem(
             kOpenImageInClientWebWindow,
             "Open Image in New Window");
@@ -2338,6 +2372,17 @@ bool ClientWebCefView::OnContextMenuCommand(
                   owner_ ? owner_->tab_id : 0, command_id);
     if (!owner_)
         return false;
+    if (command_id == kSaveVideoAs) {
+        const std::string source = params->GetSourceUrl().ToString();
+        if (!source.empty() && browser && browser->GetHost()) {
+            if (debug_enabled())
+                debug_log("CEF context menu save-video activated tab=%u",
+                          owner_->tab_id);
+            browser->GetHost()->StartDownload(source);
+            return true;
+        }
+        return false;
+    }
     if (command_id == kDownloadLinkAs) {
         const std::string link = params->GetLinkUrl().ToString();
         if (!link.empty() && browser && browser->GetHost()) {
@@ -2619,6 +2664,24 @@ static std::string trim(const gchar *text)
         return {};
     value = std::string(first, last);
     return value;
+}
+
+static std::string default_homepage_uri()
+{
+    const gchar *data_home = g_getenv("XDG_DATA_HOME");
+    g_autofree gchar *path = nullptr;
+    if (data_home && *data_home)
+        path = g_build_filename(data_home, "clientweb", "homepage.txt", nullptr);
+    else
+        path = g_build_filename(g_get_home_dir(), ".local", "share",
+                                "clientweb", "homepage.txt", nullptr);
+    g_autofree gchar *contents = nullptr;
+    if (g_file_get_contents(path, &contents, nullptr, nullptr)) {
+        std::string value = trim(contents);
+        if (!value.empty())
+            return value;
+    }
+    return "https://terminal9.neocities.org";
 }
 
 static std::string normalize_url(const gchar *input)
@@ -2980,9 +3043,10 @@ static void on_address_activate(GtkEntry *, gpointer data)
     load_address(app, app->private_mode || app->private_mode_persistent);
 }
 
-static void append_website_history(const gchar *uri, bool private_mode)
+static void append_website_history(const gchar *uri, bool private_mode,
+                                   const gchar *session_path)
 {
-    if (private_mode || !uri ||
+    if (!uri ||
         !(g_str_has_prefix(uri, "http://") ||
           g_str_has_prefix(uri, "https://") ||
           g_str_has_prefix(uri, "ftp://")))
@@ -2992,12 +3056,23 @@ static void append_website_history(const gchar *uri, bool private_mode)
     if (line.find_first_of("\r\n\t") != std::string::npos)
         return;
     line.push_back('\n');
-    gchar *directory = g_build_filename(g_get_user_data_dir(), "clientweb", nullptr);
-    if (g_mkdir_with_parents(directory, 0700) != 0) {
+    gchar *path = nullptr;
+    if (private_mode) {
+        // Private panes keep a per-session file next to their control socket
+        // in the runtime dir; it is unlinked when the pane closes.
+        if (!session_path || !*session_path)
+            return;
+        path = g_strdup(session_path);
+    } else {
+        gchar *directory =
+            g_build_filename(g_get_user_data_dir(), "clientweb", nullptr);
+        if (g_mkdir_with_parents(directory, 0700) != 0) {
+            g_free(directory);
+            return;
+        }
+        path = g_build_filename(directory, "history.txt", nullptr);
         g_free(directory);
-        return;
     }
-    gchar *path = g_build_filename(directory, "history.txt", nullptr);
     int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0) {
         size_t written = 0;
@@ -3011,7 +3086,6 @@ static void append_website_history(const gchar *uri, bool private_mode)
         g_chmod(path, 0600);
     }
     g_free(path);
-    g_free(directory);
 }
 
 static void update_page_address_status(ClientWeb *app, const gchar *uri)
@@ -3088,7 +3162,13 @@ static void on_load_changed(GtkWidget *view, gint event, gpointer data)
             gtk_entry_set_text(GTK_ENTRY(app->address), uri);
             update_page_address_status(app, uri);
         }
-        append_website_history(uri, subtab->private_mode);
+        std::string session_history;
+        const gchar *history_path = nullptr;
+        if (subtab->private_mode && app->socket_path) {
+            session_history = std::string(app->socket_path) + ".history";
+            history_path = session_history.c_str();
+        }
+        append_website_history(uri, subtab->private_mode, history_path);
     }
     (void)event;
 }
@@ -3098,6 +3178,15 @@ static gboolean on_load_failed(GtkWidget *view, gint, const gchar *,
 {
     auto *app = static_cast<ClientWeb *>(data);
     BrowserSubtab *subtab = find_browser_subtab(app, view);
+    if (error && error->code == -3) {
+        // ERR_ABORTED is a canceled navigation, not a failure — the page was
+        // superseded or the load was interrupted intentionally.
+        const std::string origin = diagnostic_origin(
+            app->webkit->get_uri(view), subtab && subtab->private_mode);
+        debug_log("page load aborted tab=%u origin=%s",
+                  app->tab_id, origin.c_str());
+        return FALSE;
+    }
     if (subtab) {
         subtab->navigation_failed = true;
         if (view == app->web_view)
@@ -4331,6 +4420,9 @@ static void cleanup_tab(ClientWeb *app)
     }
     if (app->socket_path) {
         g_unlink(app->socket_path);
+        g_autofree gchar *session_history =
+            g_strdup_printf("%s.history", app->socket_path);
+        g_unlink(session_history);
         g_free(app->socket_path);
         app->socket_path = nullptr;
     }
@@ -4767,6 +4859,28 @@ static bool handle_browser_visibility_shortcut(ClientWeb *app, guint keyval,
     return false;
 }
 
+// True when the pane's foreground process is the shell itself, meaning no
+// foreground job is running. Uses the pty's foreground process group.
+static bool terminal_shell_is_idle(VteTerminal *terminal)
+{
+    VtePty *pty = vte_terminal_get_pty(terminal);
+    if (!pty)
+        return false;
+    int fd = vte_pty_get_fd(pty);
+    if (fd < 0)
+        return false;
+    pid_t foreground = tcgetpgrp(fd);
+    if (foreground <= 0)
+        return false;
+    g_autofree gchar *comm_path =
+        g_strdup_printf("/proc/%ld/comm", static_cast<long>(foreground));
+    g_autofree gchar *comm = nullptr;
+    if (!g_file_get_contents(comm_path, &comm, nullptr, nullptr) || !comm)
+        return false;
+    g_strstrip(comm);
+    return g_strcmp0(comm, "bash") == 0;
+}
+
 static gboolean on_terminal_key_press(GtkWidget *widget, GdkEventKey *event,
                                       gpointer data)
 {
@@ -4787,6 +4901,11 @@ static gboolean on_terminal_key_press(GtkWidget *widget, GdkEventKey *event,
         if (!copy_terminal_selection(widget, app->selection,
                                      GDK_SELECTION_CLIPBOARD))
             vte_terminal_copy_clipboard_format(terminal, VTE_FORMAT_TEXT);
+        // When the pane is idle at the shell prompt, let ^C through as well
+        // so pressing Ctrl+C also resets to a fresh prompt. While a job runs
+        // in the foreground the key only copies, never interrupts it.
+        if (terminal_shell_is_idle(terminal))
+            return FALSE;
         return TRUE;
     }
     if ((modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && copy_key) ||
@@ -4894,9 +5013,10 @@ static ClientWeb *current_client_tab(ClientWebWindow *owner)
     return nullptr;
 }
 
-static gboolean on_window_key_press(GtkWidget *, GdkEventKey *event, gpointer data)
+static bool window_level_key_press(ClientWebWindow *owner, GdkEventKey *event)
 {
-    auto *owner = static_cast<ClientWebWindow *>(data);
+    if (!owner)
+        return false;
     if (event->keyval == GDK_KEY_F11 &&
         !(event->state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK |
                           GDK_MOD1_MASK))) {
@@ -4947,9 +5067,15 @@ static gboolean on_window_key_press(GtkWidget *, GdkEventKey *event, gpointer da
          (control && (event->keyval == GDK_KEY_r ||
                       event->keyval == GDK_KEY_R)))) {
         reload_web_view(app, app->web_view, "window-key");
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
+}
+
+static gboolean on_window_key_press(GtkWidget *, GdkEventKey *event, gpointer data)
+{
+    return window_level_key_press(static_cast<ClientWebWindow *>(data), event)
+        ? TRUE : FALSE;
 }
 
 static void add_shortcut_heading(GtkGrid *grid, gint *row,
@@ -5576,10 +5702,19 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
                                         app->owner->window_id, app->tab_id);
     static const gchar rc_contents[] =
         "if [ -r \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n"
-        "if [[ ${CLIENTWEB_PRIVATE_MODE:-0} == 1 ]]; then set +o history; fi\n"
+        "_CLIENTWEB_SAVED_HISTFILE=$HISTFILE\n"
+        // Private panes keep command history in memory for the session but
+        // pin HISTFILE to /dev/null so nothing is ever written to disk; the
+        // in-memory list dies with the pane. Bash already loaded ~/.bash_history
+        // before this rcfile ran, so clear it: only this session's commands may
+        // feed ble.sh autosuggest.
+        "if [[ ${CLIENTWEB_PRIVATE_MODE:-0} == 1 ]]; then\n"
+        "  HISTFILE=/dev/null\n"
+        "  builtin history -c\n"
+        "fi\n"
         "url() {\n"
         "  if [[ $# -eq 0 ]]; then printf 'Usage: url [private] <address>\\n' >&2; return 2; fi\n"
-        "  if [[ -o history ]]; then builtin history -d \"$HISTCMD\"; fi\n"
+        "  if [[ -o history ]]; then { builtin history -d -1 || builtin history -d \"$HISTCMD\"; } 2>/dev/null; fi\n"
         "  if [[ \"${1-}\" == private ]]; then\n"
         "    shift\n"
         "    if [[ $# -eq 0 ]]; then printf 'Usage: url private <address>\\n' >&2; return 2; fi\n"
@@ -5589,6 +5724,7 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
         "  fi\n"
         "}\n"
         "reload() { command clientweb --reload; }\n"
+        "refresh() { command clientweb --reload; }\n"
         "help() { command clientweb help; }\n"
         "hashfile() { command clientweb hash \"$@\"; }\n"
         "add() {\n"
@@ -5641,21 +5777,104 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
         "forward() { command clientweb --forward; }\n"
         "private() {\n"
         "  if [[ $# -eq 0 ]]; then\n"
-        "    if [[ -o history ]]; then builtin history -d \"$HISTCMD\"; fi\n"
+        "    if [[ -o history ]]; then { builtin history -d -1 || builtin history -d \"$HISTCMD\"; } 2>/dev/null; fi\n"
         "    CLIENTWEB_PRIVATE_MODE=1; export CLIENTWEB_PRIVATE_MODE\n"
-        "    set +o history\n"
+        "    HISTFILE=/dev/null\n"
+        "    builtin history -c\n"
         "    command clientweb --private-mode-on || return $?\n"
         "    printf 'Private mode is on for this pane.\\n'\n"
         "  elif [[ $# -eq 1 && \"$1\" == off ]]; then\n"
         "    command clientweb --private-mode-off || return $?\n"
         "    CLIENTWEB_PRIVATE_MODE=0; export CLIENTWEB_PRIVATE_MODE\n"
-        "    set -o history\n"
+        "    HISTFILE=${_CLIENTWEB_SAVED_HISTFILE:-$HOME/.bash_history}\n"
+        "    builtin history -r\n"
         "    printf 'Private mode is off for this pane.\\n'\n"
         "  else printf 'Usage: private | private off\\n' >&2; return 2; fi\n"
         "}\n"
         "hide() { command clientweb --hide; }\n"
         "unhide() { command clientweb --unhide; }\n"
-        "close() { command clientweb --close; }\n";
+        "close() { command clientweb --close; }\n"
+        "homepage() { command clientweb homepage \"$@\"; }\n"
+        "ping() { command clientweb ping \"$@\"; }\n"
+        "traceroute() { command clientweb traceroute \"$@\"; }\n"
+        "ipconfig() { command clientweb ipconfig; }\n"
+        "myip() { command clientweb myip; }\n"
+        "ping6() { command clientweb ping6 \"$@\"; }\n"
+        "traceroute6() { command clientweb traceroute6 \"$@\"; }\n"
+        "tracepath() { command clientweb tracepath \"$@\"; }\n"
+        "tracepath6() { command clientweb tracepath6 \"$@\"; }\n"
+        "ip() { command clientweb ip \"$@\"; }\n"
+        "route() { command clientweb route \"$@\"; }\n"
+        "arp() { command clientweb arp \"$@\"; }\n"
+        "nmcli() { command clientweb nmcli \"$@\"; }\n"
+        "nmtui() { command clientweb nmtui \"$@\"; }\n"
+        "networkctl() { command clientweb networkctl \"$@\"; }\n"
+        "dig() { command clientweb dig \"$@\"; }\n"
+        "nslookup() { command clientweb nslookup \"$@\"; }\n"
+        "host() { command clientweb host \"$@\"; }\n"
+        "delv() { command clientweb delv \"$@\"; }\n"
+        "getent() { command clientweb getent \"$@\"; }\n"
+        "whois() { command clientweb whois \"$@\"; }\n"
+        "rdap() { command clientweb rdap \"$@\"; }\n"
+        "avahi-browse() { command clientweb avahi-browse \"$@\"; }\n"
+        "avahi-resolve() { command clientweb avahi-resolve \"$@\"; }\n"
+        "ss() { command clientweb ss \"$@\"; }\n"
+        "netstat() { command clientweb netstat \"$@\"; }\n"
+        "lsof() { command clientweb lsof \"$@\"; }\n"
+        "fuser() { command clientweb fuser \"$@\"; }\n"
+        "nc() { command clientweb nc \"$@\"; }\n"
+        "netcat() { command clientweb netcat \"$@\"; }\n"
+        "socat() { command clientweb socat \"$@\"; }\n"
+        "telnet() { command clientweb telnet \"$@\"; }\n"
+        "bmon() { command clientweb bmon \"$@\"; }\n"
+        "nstat() { command clientweb nstat \"$@\"; }\n"
+        "curl() { command clientweb curl \"$@\"; }\n"
+        "wget() { command clientweb wget \"$@\"; }\n"
+        "lynx() { command clientweb lynx \"$@\"; }\n"
+        "httping() { command clientweb httping \"$@\"; }\n"
+        "openssl() { command clientweb openssl \"$@\"; }\n"
+        "ssh() { command clientweb ssh \"$@\"; }\n"
+        "scp() { command clientweb scp \"$@\"; }\n"
+        "sftp() { command clientweb sftp \"$@\"; }\n"
+        "sshfs() { command clientweb sshfs \"$@\"; }\n"
+        "ssh-keygen() { command clientweb ssh-keygen \"$@\"; }\n"
+        "ssh-copy-id() { command clientweb ssh-copy-id \"$@\"; }\n"
+        "ssh-agent() { command clientweb ssh-agent \"$@\"; }\n"
+        "ssh-add() { command clientweb ssh-add \"$@\"; }\n"
+        "ssh-keyscan() { command clientweb ssh-keyscan \"$@\"; }\n"
+        "wg() { command clientweb wg \"$@\"; }\n"
+        "wg-quick() { command clientweb wg-quick \"$@\"; }\n"
+        "cloudflared() { command clientweb cloudflared \"$@\"; }\n"
+        "bluetoothctl() { command clientweb bluetoothctl \"$@\"; }\n"
+        "btmon() { command clientweb btmon \"$@\"; }\n"
+        "btmgmt() { command clientweb btmgmt \"$@\"; }\n"
+        "hciconfig() { command clientweb hciconfig \"$@\"; }\n"
+        "hcitool() { command clientweb hcitool \"$@\"; }\n"
+        "hostname() { command clientweb hostname \"$@\"; }\n"
+        "hostnamectl() { command clientweb hostnamectl \"$@\"; }\n"
+        "lsusb() { command clientweb lsusb \"$@\"; }\n"
+        "lspci() { command clientweb lspci \"$@\"; }\n"
+        "dmesg() { command clientweb dmesg \"$@\"; }\n"
+        "lsmod() { command clientweb lsmod \"$@\"; }\n"
+        "journalctl() { command clientweb journalctl \"$@\"; }\n"
+        "systemctl() { command clientweb systemctl \"$@\"; }\n"
+        // ble.sh gives the pane the same autosuggest/line-editing feel as
+        // Terminal9 itself when a copy is available.
+        "for _blesh in \"${TERMINAL9_RESOURCE_ROOT:-/usr/share/terminal9}/blesh/ble.sh\" \\\n"
+        "              /usr/share/terminal9/blesh/ble.sh \\\n"
+        "              \"$HOME/CascadeProjects/terminal9-2.8.10/shell/blesh/ble.sh\"; do\n"
+        "  [[ -f $_blesh ]] && { source \"$_blesh\"; break; }\n"
+        "done\n"
+        "unset _blesh\n"
+        // Suggest only what the pane's own command history contains; the
+        // default source list also has \"syntax\", which completes command
+        // and file names (e.g. .bash_logout). core-complete must be imported
+        // first because it lazily resets _ble_complete_auto_source to the
+        // default on first use.
+        "if declare -F ble-import >/dev/null 2>&1; then\n"
+        "  ble-import lib/core-complete\n"
+        "  _ble_complete_auto_source=(history)\n"
+        "fi\n";
     GError *error = nullptr;
     if (!g_file_set_contents(app->bash_rc_path, rc_contents, -1, &error) ||
         g_chmod(app->bash_rc_path, 0600) != 0) {
@@ -6058,6 +6277,8 @@ static gboolean on_web_view_key_press(GtkWidget *widget, GdkEventKey *event,
         return TRUE;
     if (widget == app->address)
         return FALSE;
+    if (app->owner && window_level_key_press(app->owner, event))
+        return TRUE;
     if (ClientWebCefView *state = cef_view_state(widget)) {
         state->SendKey(event, true);
         return TRUE;
@@ -6255,6 +6476,11 @@ int main(int argc, char **argv)
         }
     }
     app->private_window = private_mode;
+    std::string homepage;
+    if (!initial_url || !*initial_url) {
+        homepage = default_homepage_uri();
+        initial_url = homepage.c_str();
+    }
     ClientWeb *first_tab = create_tab(app, initial_url, private_mode);
     gtk_widget_show_all(app->window);
     gtk_window_present(GTK_WINDOW(app->window));
@@ -6414,8 +6640,12 @@ GtkWidget *create_native_window_widget(const Terminal9NativeHostV1 *host,
     add_clientweb_host_menu(host, window, owner);
     host->set_window_title(window, "ClientWeb");
 
-    const gchar *initial_uri = initial_target && *initial_target
-        ? initial_target : "about:blank";
+    std::string homepage_fallback;
+    if (!initial_target || !*initial_target) {
+        homepage_fallback = default_homepage_uri();
+        initial_target = homepage_fallback.c_str();
+    }
+    const gchar *initial_uri = initial_target;
     ClientWeb *tab = create_tab(owner, initial_uri, private_mode);
     if (!tab) {
         gtk_widget_destroy(root);
@@ -6443,8 +6673,8 @@ void destroy_native_window_widget(GtkWidget *, gpointer data)
 const Terminal9NativePluginV1 native_plugin {
     TERMINAL9_NATIVE_PLUGIN_ABI_VERSION,
     sizeof(Terminal9NativePluginV1),
-    "clientweb-2.1",
-    "terminal9-CLIentweb 2.1",
+    "clientweb-2.2",
+    "terminal9-CLIentweb 2.2",
     create_native_window_widget,
     destroy_native_window_widget
 };

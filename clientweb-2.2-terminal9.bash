@@ -9,7 +9,7 @@ _terminal9_clientweb_plugin_dir=$(
     cd -- "$_terminal9_clientweb_plugin_dir" 2>/dev/null && pwd -P
 )
 [[ -n $_terminal9_clientweb_plugin_dir ]] ||
-    _terminal9_clientweb_plugin_dir=$HOME/CascadeProjects/clientweb_terminal9_plugin-2.1
+    _terminal9_clientweb_plugin_dir=$HOME/CascadeProjects/clientweb_terminal9_plugin-2.2
 unset _terminal9_clientweb_plugin_source
 
 _terminal9_clientweb_resolve_root() {
@@ -22,7 +22,7 @@ _terminal9_clientweb_resolve_root() {
         "${CLIENTWEB_PLUGIN_ROOT:-}" \
         "$launcher_root" \
         "$_terminal9_clientweb_plugin_dir" \
-        "$HOME/CascadeProjects/clientweb_terminal9_plugin-2.1"; do
+        "$HOME/CascadeProjects/clientweb_terminal9_plugin-2.2"; do
         [[ -n $candidate ]] || continue
         if [[ -x $candidate/clientweb &&
               -f $candidate/clientweb-app.cpp &&
@@ -53,12 +53,12 @@ _terminal9_clientweb_check_launcher() {
     local root launcher
     root=$(_terminal9_clientweb_resolve_root)
     if [[ -z $root ]]; then
-        printf 'ClientWeb 2.1: CEF checkout not found; refusing to fall back to the legacy WebKit version. Set CLIENTWEB_PLUGIN_ROOT to the 2.1 checkout.\n' >&2
+        printf 'ClientWeb 2.2: CEF checkout not found; refusing to fall back to the legacy WebKit version 2.2 checkout.\n' >&2
         return 127
     fi
     launcher=$(_terminal9_clientweb_resolve_launcher)
     if [[ -z $launcher || ! -x $launcher ]]; then
-        printf 'ClientWeb 2.1: launcher not found in the CEF checkout %s.\n' "$root" >&2
+        printf 'ClientWeb 2.2: launcher not found in the CEF checkout %s.\n' "$root" >&2
         return 127
     fi
     printf '%s\n' "$launcher"
@@ -68,13 +68,13 @@ _terminal9_clientweb_remove_legacy_user_launcher() {
     local legacy_launcher
     legacy_launcher=${XDG_CONFIG_HOME:-$HOME/.config}/terminal9/plugins/clientweb-terminal9.bash
     if [[ -d $legacy_launcher && ! -L $legacy_launcher ]]; then
-        printf 'ClientWeb 2.1: refusing to remove a directory at %s.\n' \
+        printf 'ClientWeb 2.2: refusing to remove a directory at %s.\n' \
             "$legacy_launcher" >&2
         return 1
     fi
     if [[ -e $legacy_launcher || -L $legacy_launcher ]]; then
         if ! rm -f -- "$legacy_launcher"; then
-            printf 'ClientWeb 2.1: could not remove the installed legacy launcher %s.\n' \
+            printf 'ClientWeb 2.2: could not remove the installed legacy launcher %s.\n' \
                 "$legacy_launcher" >&2
             return 1
         fi
@@ -86,13 +86,13 @@ _terminal9_clientweb_remove_legacy_user_module() {
     local legacy_module=$plugin_dir/clientweb-native.so
     [[ -d $plugin_dir ]] || return 0
     if [[ -d $legacy_module && ! -L $legacy_module ]]; then
-        printf 'ClientWeb 2.1: refusing to remove a directory at %s.\n' \
+        printf 'ClientWeb 2.2: refusing to remove a directory at %s.\n' \
             "$legacy_module" >&2
         return 1
     fi
     if [[ -e $legacy_module || -L $legacy_module ]]; then
         if ! rm -f -- "$legacy_module"; then
-            printf 'ClientWeb 2.1: could not remove the installed legacy module %s.\n' \
+            printf 'ClientWeb 2.2: could not remove the installed legacy module %s.\n' \
                 "$legacy_module" >&2
             return 1
         fi
@@ -107,13 +107,15 @@ _terminal9_clientweb_migrate_legacy_cli() {
     legacy_target=$(readlink -f -- "$legacy_cli" 2>/dev/null) || return 0
     case $legacy_target in
         "$HOME/CascadeProjects/clientweb-1.0/clientweb"|\
-        "$HOME/CascadeProjects/clientweb_terminal9_plugin/clientweb")
+        "$HOME/CascadeProjects/clientweb_terminal9_plugin/clientweb"|\
+        "$HOME/CascadeProjects/clientweb_terminal9_plugin-2.0/clientweb"|\
+        "$HOME/CascadeProjects/clientweb_terminal9_plugin-2.1/clientweb")
             if [[ ! -x $root/clientweb ]]; then
-                printf 'ClientWeb 2.1: cannot update legacy command link; 2.1 launcher is missing.\n' >&2
+                printf 'ClientWeb 2.2: cannot update legacy command link; 2.2 launcher is missing.\n' >&2
                 return 1
             fi
             if ! ln -sfn -- "$root/clientweb" "$legacy_cli"; then
-                printf 'ClientWeb 2.1: could not update the legacy command link %s.\n' \
+                printf 'ClientWeb 2.2: could not update the legacy command link %s.\n' \
                     "$legacy_cli" >&2
                 return 1
             fi
@@ -123,28 +125,28 @@ _terminal9_clientweb_migrate_legacy_cli() {
 
 _terminal9_clientweb_write_cleanup_manifest() {
     local plugin_dir=${XDG_CONFIG_HOME:-$HOME/.config}/terminal9/plugins
-    local manifest=$plugin_dir/clientweb-2.1-terminal9.bash.manifest
+    local manifest=$plugin_dir/clientweb-2.2-terminal9.bash.manifest
     local temporary
     if [[ -L $plugin_dir || ( -e $plugin_dir && ! -d $plugin_dir ) ||
           -L $manifest || -d $manifest ]]; then
-        printf 'ClientWeb 2.1: unsafe plugin cleanup manifest path: %s\n' \
+        printf 'ClientWeb 2.2: unsafe plugin cleanup manifest path: %s\n' \
             "$manifest" >&2
         return 1
     fi
     mkdir -p -m 700 -- "$plugin_dir" || return 1
-    temporary=$(mktemp "$plugin_dir/.clientweb-2.1-cleanup.XXXXXX") || return 1
+    temporary=$(mktemp "$plugin_dir/.clientweb-2.2-cleanup.XXXXXX") || return 1
     if ! {
         printf 'terminal9-plugin-cleanup-v1\n'
-        printf 'file clientweb-2.1-native.so\n'
+        printf 'file clientweb-2.2-native.so\n'
         printf 'file clientweb-native.so\n'
         printf 'file cef-browser-helper.bin\n'
-        printf 'data clientweb-2.1\n'
+        printf 'data clientweb-2.2\n'
         printf 'data clientweb\n'
     } > "$temporary" ||
        ! chmod 600 -- "$temporary" ||
        ! mv -f -- "$temporary" "$manifest"; then
         rm -f -- "$temporary"
-        printf 'ClientWeb 2.1: could not register the plugin cleanup manifest.\n' >&2
+        printf 'ClientWeb 2.2: could not register the plugin cleanup manifest.\n' >&2
         return 1
     fi
 }
@@ -211,7 +213,7 @@ _terminal9_clientweb_open_native_window() {
     elif [[ -n $target ]]; then
         target=$("$launcher" --normalize-target "$target") || return
     else
-        target=about:blank
+        target=$("$launcher" homepage) || return
     fi
 
     module=$root/clientweb-native.so
@@ -231,17 +233,17 @@ _terminal9_clientweb_open_native_window() {
         return 1
     fi
     native_plugin_dir=${XDG_CONFIG_HOME:-$HOME/.config}/terminal9/plugins
-    installed_module=$native_plugin_dir/clientweb-2.1-native.so
+    installed_module=$native_plugin_dir/clientweb-2.2-native.so
     installed_helper=$native_plugin_dir/cef-browser-helper.bin
     legacy_module=$native_plugin_dir/clientweb-native.so
     if [[ -d $legacy_module && ! -L $legacy_module ]]; then
-        printf 'ClientWeb 2.1: refusing to remove a directory at %s.\n' \
+        printf 'ClientWeb 2.2: refusing to remove a directory at %s.\n' \
             "$legacy_module" >&2
         return 1
     fi
     if [[ -e $legacy_module || -L $legacy_module ]]; then
         if ! rm -f -- "$legacy_module"; then
-            printf 'ClientWeb 2.1: could not remove the installed legacy module %s.\n' \
+            printf 'ClientWeb 2.2: could not remove the installed legacy module %s.\n' \
                 "$legacy_module" >&2
             return 1
         fi
@@ -266,7 +268,7 @@ _terminal9_clientweb_open_native_window() {
         return 127
     fi
 
-    TERMINAL9_WINDOW_PLUGIN=clientweb-2.1 \
+    TERMINAL9_WINDOW_PLUGIN=clientweb-2.2 \
         TERMINAL9_NATIVE_PLUGIN_DIR="$native_plugin_dir" \
         CLIENTWEB_INITIAL_URL="$target" \
         CLIENTWEB_INITIAL_PRIVATE="$private_mode" \
@@ -307,7 +309,7 @@ clientweb() {
             fi
             _terminal9_clientweb_open_native_window "$*" 0 1
             ;;
-        --dump|hash|help|--help|-h|--version|--normalize-target|--history-list|--history-clear|--history-get|--history-delete|--bookmark-add|--close|--back|--forward|--private-mode-on|--private-mode-off|--hide|--unhide)
+        --dump|hash|help|--help|-h|--version|--normalize-target|--history-list|--history-clear|--history-get|--history-delete|--bookmark-add|--close|--back|--forward|--private-mode-on|--private-mode-off|--hide|--unhide|homepage|traceroute|traceroute6|tracepath|tracepath6|ipconfig|ping|ping6|myip|bookmarks|ip|route|arp|whois|rdap|httping|nmcli|nmtui|networkctl|dig|nslookup|host|delv|getent|avahi-browse|avahi-resolve|ss|netstat|lsof|fuser|nc|netcat|socat|telnet|bmon|nstat|curl|wget|lynx|openssl|ssh|scp|sftp|sshfs|ssh-keygen|ssh-copy-id|ssh-agent|ssh-add|ssh-keyscan|wg|wg-quick|cloudflared|bluetoothctl|btmon|btmgmt|hciconfig|hcitool|hostname|hostnamectl|lsusb|lspci|dmesg|lsmod|journalctl|systemctl)
             local launcher
             launcher=$(_terminal9_clientweb_check_launcher) || return
             "$launcher" "$@"

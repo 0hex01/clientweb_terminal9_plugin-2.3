@@ -12,7 +12,7 @@ browser.
 Install the Terminal9 plugin from a Terminal9 pane:
 
 ```sh
-plugin "/path/to/clientweb-2.1-terminal9.bash"
+plugin "/path/to/clientweb-2.2-terminal9.bash"
 ```
 
 Run the standalone terminal/browser window by executing the built binary:
@@ -47,6 +47,39 @@ url private https://example.com
 add bookmark
 bookmarks
 bookmarks 2
+homepage
+homepage https://example.com
+homepage reset
+ping example.com
+ping6 example.com
+traceroute example.com
+tracepath example.com
+ipconfig
+myip
+ip route
+ip neigh
+route
+arp
+dig example.com
+nslookup example.com
+host example.com
+whois example.com
+rdap example.com
+ss -tulpn
+nc -l 8080
+socat TCP-L:8080,fork STDOUT
+telnet example.com 80
+curl -I https://terminal9.neocities.org
+httping terminal9.neocities.org
+openssl s_client -connect terminal9.neocities.org:443
+nmcli device status
+networkctl status
+ssh user@example.com
+wg show
+bmon
+nstat
+hostname -I
+systemctl status NetworkManager
 hashfile --algorithm sha512 Downloads/archive.tar
 help
 history
@@ -70,7 +103,7 @@ are provided for legacy compatibility, not security-sensitive integrity checks.
 
 ## Terminal9 Plugin
 
-`clientweb-2.1-terminal9.bash` integrates ClientWeb with Terminal9's interactive
+`clientweb-2.2-terminal9.bash` integrates ClientWeb with Terminal9's interactive
 Bash shell. Terminal9 2.8.5's native GTK plugin ABI gives ClientWeb the full
 window content area while preserving Terminal9's native window, titlebar,
 File/Edit/View/Help menus, and window controls. ClientWeb contributes its Edit
@@ -80,7 +113,7 @@ Load the shell commands from a Terminal9 pane with:
 (first download or clone repository)
 
 ```sh
-plugin "/path/to/clientweb-2.1-terminal9.bash"
+plugin "/path/to/clientweb-2.2-terminal9.bash"
 ```
 
 The `plugin` command loads the Bash functions in the current pane and saves a
@@ -93,7 +126,7 @@ zoom, history, bookmarks, shortcuts, and hashing remain available.
 
 The GTK module uses CEF windowless rendering instead of native child-window
 embedding. Build it with `make clientweb-native-plugin`; the Bash command
-builds it when needed and installs `clientweb-2.1-native.so` and
+builds it when needed and installs `clientweb-2.2-native.so` and
 `cef-browser-helper.bin` to
 `${XDG_CONFIG_HOME:-$HOME/.config}/terminal9/plugins` before launching
 Terminal9 2.8.5 or newer. It removes the previous user-installed
@@ -116,7 +149,7 @@ remain until the pane closes.
 `url private <address>` embeds a private ClientWeb workspace.
 `hashfile [--algorithm TYPE] FILE...` hashes files in the current pane.
 
-Set `CLIENTWEB_PLUGIN_ROOT` or `CLIENTWEB_LAUNCHER` to the 2.1 CEF checkout if
+Set `CLIENTWEB_PLUGIN_ROOT` or `CLIENTWEB_LAUNCHER` to the 2.2 CEF checkout if
 you move the ClientWeb files; legacy WebKit paths are never selected. Set
 `TERMINAL9_BINARY` to the Terminal9 2.8.5 executable when using a custom build
 or launching from outside Terminal9. Terminal9's shell history

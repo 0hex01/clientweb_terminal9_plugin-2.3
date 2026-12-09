@@ -39,7 +39,7 @@ class TargetTests(unittest.TestCase):
         self.assertIn("StartDownload(url)", source)
         self.assertIn("void ClientWebCefView::OnPaint", source)
         self.assertIn("cef-browser-helper.bin", source)
-        self.assertIn('"clientweb-2.1"', source)
+        self.assertIn('"clientweb-2.2"', source)
         self.assertIn("CLIENTWEB_ENABLE_GPU", source)
         self.assertNotIn('dlopen("libwebkit2gtk-4.1.so.0"', source)
         self.assertIn("-lcef", makefile)
@@ -423,6 +423,185 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(clientweb.add_current_bookmark(), 0)
                 self.assertEqual(clientweb.read_bookmarks(),
                                  [("Example Domain", "https://example.com")])
+
+    def test_homepage_defaults_to_site_and_can_be_set_and_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "homepage.txt"
+            with patch.object(clientweb, "homepage_file", return_value=path):
+                self.assertEqual(clientweb.read_homepage(),
+                                 "https://terminal9.neocities.org")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(clientweb.main(["homepage"]), 0)
+                self.assertEqual(output.getvalue().strip(),
+                                 "https://terminal9.neocities.org")
+                self.assertEqual(clientweb.main(["homepage", "example.com"]), 0)
+                self.assertEqual(clientweb.read_homepage(),
+                                 "https://example.com")
+                self.assertEqual(clientweb.main(["homepage", "reset"]), 0)
+                self.assertEqual(clientweb.read_homepage(),
+                                 "https://terminal9.neocities.org")
+
+    def test_bare_launch_opens_the_configured_homepage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "homepage.txt"
+            with patch.object(clientweb, "homepage_file", return_value=path), \
+                 patch.object(clientweb, "send_to_current_app",
+                              return_value=None), \
+                 patch.object(clientweb, "launch_app", return_value=0) as launch:
+                clientweb.write_homepage("https://example.org")
+                self.assertEqual(clientweb.main([]), 0)
+            launch.assert_called_once_with("https://example.org")
+
+    def test_ping_defaults_to_four_echo_requests(self):
+        calls = []
+
+        def fake_run(command, check=False, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(clientweb.shutil, "which",
+                          return_value="/bin/ping"), \
+             patch.object(clientweb.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(clientweb.main(["ping", "example.com"]), 0)
+            self.assertEqual(calls,
+                             [["/bin/ping", "-c", "4", "example.com"]])
+            self.assertEqual(
+                clientweb.main(["ping", "-c", "2", "example.com"]), 0)
+            self.assertEqual(calls[1],
+                             ["/bin/ping", "-c", "2", "example.com"])
+
+    def test_ipconfig_runs_ip_address_and_route(self):
+        calls = []
+
+        def fake_run(command, check=False, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(clientweb.shutil, "which",
+                          return_value="/usr/sbin/ip"), \
+             patch.object(clientweb.subprocess, "run", side_effect=fake_run):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(clientweb.main(["ipconfig"]), 0)
+            self.assertEqual(calls, [["/usr/sbin/ip", "address"],
+                                     ["/usr/sbin/ip", "route"]])
+
+    def test_traceroute_falls_back_to_tracepath(self):
+        calls = []
+
+        def fake_run(command, check=False, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        which = {"traceroute": None, "tracepath": "/usr/bin/tracepath"}
+        with patch.object(clientweb.shutil, "which",
+                          side_effect=lambda tool: which.get(tool)), \
+             patch.object(clientweb.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(clientweb.main(["traceroute", "example.com"]), 0)
+            self.assertEqual(calls,
+                             [["/usr/bin/tracepath", "example.com"]])
+
+    def test_myip_prints_internal_and_external_addresses(self):
+        with patch.object(clientweb, "internal_addresses",
+                          return_value=["192.168.0.5"]), \
+             patch.object(clientweb, "external_address",
+                          return_value="203.0.113.7"):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(clientweb.main(["myip"]), 0)
+            self.assertIn("192.168.0.5", output.getvalue())
+            self.assertIn("203.0.113.7", output.getvalue())
+
+    def test_external_tool_commands_pass_through_to_system_binary(self):
+        calls = []
+
+        def fake_run(command, check=False, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(clientweb.shutil, "which",
+                          side_effect=lambda tool: f"/usr/sbin/{tool}"), \
+             patch.object(clientweb.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(clientweb.main(["ip", "route"]), 0)
+            self.assertEqual(clientweb.main(["dig", "example.com"]), 0)
+            self.assertEqual(clientweb.main(["ssh", "host", "id"]), 0)
+            self.assertEqual(
+                calls, [["/usr/sbin/ip", "route"],
+                        ["/usr/sbin/dig", "example.com"],
+                        ["/usr/sbin/ssh", "host", "id"]])
+
+    def test_missing_external_tool_reports_the_package(self):
+        with patch.object(clientweb.shutil, "which", return_value=None):
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                self.assertEqual(clientweb.main(["nc"]), 127)
+            self.assertIn("sudo apt install netcat-openbsd", error.getvalue())
+
+    def test_route_reads_proc_net_route(self):
+        fixture = (
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t"
+            "MTU\tWindow\tIRTT\n"
+            "wlp108s0f0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+            "wlp108s0f0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n")
+        rows = clientweb.format_route(fixture)
+        self.assertEqual(rows,
+                         [("0.0.0.0", "192.168.1.1", "0.0.0.0", "0003",
+                           "600", "wlp108s0f0"),
+                          ("192.168.1.0", "0.0.0.0", "255.255.255.0", "0001",
+                           "600", "wlp108s0f0")])
+
+    def test_arp_reads_proc_net_arp(self):
+        fixture = (
+            "IP address       HW type     Flags       HW address            "
+            "Mask     Device\n"
+            "192.168.1.1      0x1         0x2         a8:29:48:53:75:fe     *    "
+            "   wlp108s0f0\n")
+        rows = clientweb.format_arp(fixture)
+        self.assertEqual(rows,
+                         [("192.168.1.1", "0x1", "0x2",
+                           "a8:29:48:53:75:fe", "wlp108s0f0")])
+
+    def test_whois_uses_referral_server(self):
+        queries = []
+
+        def fake_query(server, query, timeout=10):
+            queries.append(server)
+            if server == "whois.iana.org":
+                return "refer:        whois.example.test\n"
+            return "Domain Name: EXAMPLE.COM\n"
+
+        with patch.object(clientweb, "whois_query", side_effect=fake_query):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(clientweb.main(["whois", "example.com"]), 0)
+            self.assertIn("Domain Name: EXAMPLE.COM", output.getvalue())
+            self.assertEqual(queries,
+                             ["whois.iana.org", "whois.example.test"])
+
+    def test_rdap_detects_ip_targets(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"handle": "EXAMPLE"}'
+
+        seen = []
+
+        def fake_open(url, timeout=10):
+            seen.append(url)
+            return FakeResponse()
+
+        with patch.object(clientweb.urllib.request, "urlopen",
+                          side_effect=fake_open):
+            self.assertEqual(clientweb.main(["rdap", "203.0.113.7"]), 0)
+            self.assertEqual(clientweb.main(["rdap", "example.com"]), 0)
+            self.assertEqual(seen, ["https://rdap.org/ip/203.0.113.7",
+                                    "https://rdap.org/domain/example.com"])
 
     def test_bookmarks_command_opens_selected_entry(self):
         with tempfile.TemporaryDirectory() as directory:

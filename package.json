@@ -1,0 +1,23 @@
+{
+  "name": "clientweb_terminal9_plugin-2.2",
+  "version": "1.0.0",
+  "description": "<https://terminal9.neocities.org/clientweb.html>",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0hex01/clientweb_terminal9_plugin-2.2.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/0hex01/clientweb_terminal9_plugin-2.2/issues"
+  },
+  "homepage": "https://github.com/0hex01/clientweb_terminal9_plugin-2.2#readme"
+}
