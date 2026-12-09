@@ -15,6 +15,20 @@ Install the Terminal9 plugin from a Terminal9 pane:
 plugin "/path/to/clientweb-2.2-terminal9.bash"
 ```
 
+Or install from npm — the package carries the built binary, its CEF helper,
+the launcher, and the Terminal9 plugin script:
+
+```sh
+npm i @0hex01/clientweb-2.2          # project-local
+npm i -g @0hex01/clientweb-2.2       # puts clientweb + clientweb-app on PATH
+```
+
+Then install the plugin from the package's loader:
+
+```sh
+plugin "$(npm root -g)/@0hex01/clientweb-2.2/clientweb-2.2-terminal9.bash"
+```
+
 Run the standalone terminal/browser window by executing the built binary:
 
 ```sh

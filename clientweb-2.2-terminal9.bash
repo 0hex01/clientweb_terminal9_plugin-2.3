@@ -270,6 +270,8 @@ _terminal9_clientweb_open_native_window() {
 
     TERMINAL9_WINDOW_PLUGIN=clientweb-2.2 \
         TERMINAL9_NATIVE_PLUGIN_DIR="$native_plugin_dir" \
+        TERMINAL9_WINDOW_TARGET="$target" \
+        TERMINAL9_WINDOW_PRIVATE="$private_mode" \
         CLIENTWEB_INITIAL_URL="$target" \
         CLIENTWEB_INITIAL_PRIVATE="$private_mode" \
         "$terminal9_bin"
