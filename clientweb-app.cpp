@@ -168,6 +168,13 @@ struct ClientWeb {
     std::string context_image_uri;
     std::string program_dir;
     std::string requested_uri;
+    std::string gate_origin_leaf;
+    std::string gate_pending_uri;
+    bool gate_join_pending = false;
+    bool gate_nav_deferred = false;
+    bool gate_pending_private = false;
+    guint gate_join_ticks = 0;
+    guint gate_join_source = 0;
     guint tab_id = 0;
     guint focus_source_id = 0;
     guint split_source_id = 0;
@@ -2952,7 +2959,7 @@ static void show_browser(ClientWeb *app)
                     if (row_height <= 0)
                         row_height = 18;
                     const gint terminal_height =
-                        static_cast<gint>(row_height * 3);
+                        static_cast<gint>(row_height * 5);
                     gtk_widget_set_size_request(
                         tab->terminal, -1, terminal_height);
                     gint status_height = 0;
@@ -4489,11 +4496,13 @@ static std::string handle_clientweb_command(ClientWeb *app,
         return "OK\n";
     }
     if (name == "new-window") {
-        create_child_window(app, false, nullptr);
+        const std::string homepage = default_homepage_uri();
+        create_child_window(app, false, homepage.c_str());
         return "OK\n";
     }
     if (name == "private-window") {
-        create_child_window(app, true, nullptr);
+        const std::string homepage = default_homepage_uri();
+        create_child_window(app, true, homepage.c_str());
         return "OK\n";
     }
     if (name == "fullscreen") {
@@ -5004,6 +5013,10 @@ static void cleanup_tab(ClientWeb *app)
     if (app->focus_source_id) {
         g_source_remove(app->focus_source_id);
         app->focus_source_id = 0;
+    }
+    if (app->gate_join_source) {
+        g_source_remove(app->gate_join_source);
+        app->gate_join_source = 0;
     }
     if (app->split_source_id) {
         g_source_remove(app->split_source_id);
@@ -6330,9 +6343,85 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
                                         static_cast<unsigned>(getpid()),
                                         app->owner->window_id, app->tab_id);
     static const gchar rc_contents[] =
-        // Load the same plugin environment as a regular Terminal9 pane so
-        // this pane's 9help appends whatever plugins are loaded here; our
-        // pane-specific helpers below then override the overlapping names.
+        // Gate handoff first, before anything in the pane environment can
+        // block on an interactive prompt (terminal9.bashrc's history
+        // unlock): the pane's broker owns a cgroup whose sockets are queued
+        // for approval — join this window's whole process tree (CEF helpers
+        // included) into it so browser connections share this pane's gate
+        // and leave the parent pane's cgroup. No-op on older brokers.
+        "if [[ -n ${TERMINAL9_MODE_SOCK-} && -S $TERMINAL9_MODE_SOCK ]]; then\n"
+        "  ( python3 - \"$TERMINAL9_MODE_SOCK\" \"$PPID\" 2>/dev/null <<'__CW_JOIN__' &\n"
+        "import array, os, socket, sys\n"
+        "mode, root = sys.argv[1], int(sys.argv[2])\n"
+        "tag = os.path.basename(mode).rsplit('-', 1)[-1]\n"
+        "def pane_leaf(pid):\n"
+        "    try:\n"
+        "        with open('/proc/%d/cgroup' % pid) as h:\n"
+        "            return h.read().strip().rsplit('/', 1)[-1]\n"
+        "    except OSError:\n"
+        "        return ''\n"
+        "handoff = ''\n"
+        "p = root\n"
+        "for _ in range(16):\n"
+        "    try:\n"
+        "        with open('/proc/%d/stat' % p, 'rb') as h:\n"
+        "            p = int(h.read().rsplit(b')', 1)[1].split()[1])\n"
+        "    except (OSError, IndexError, ValueError):\n"
+        "        break\n"
+        "    if p <= 1:\n"
+        "        break\n"
+        "    leaf = pane_leaf(p)\n"
+        "    if leaf.startswith('pane') and tag not in leaf:\n"
+        "        handoff = leaf\n"
+        "        break\n"
+        "def foreign_pane(pid):\n"
+        "    leaf = pane_leaf(pid)\n"
+        "    if not leaf.startswith('pane') or tag in leaf:\n"
+        "        return False\n"
+        "    return not handoff or handoff not in leaf\n"
+        "def tree():\n"
+        "    ppid = {}\n"
+        "    for d in os.listdir('/proc'):\n"
+        "        if not d.isdigit():\n"
+        "            continue\n"
+        "        try:\n"
+        "            with open('/proc/' + d + '/stat', 'rb') as h:\n"
+        "                ppid[int(d)] = int(h.read().rsplit(b')', 1)[1].split()[1])\n"
+        "        except (OSError, IndexError, ValueError):\n"
+        "            pass\n"
+        "    todo, seen = [root], set()\n"
+        "    while todo:\n"
+        "        p = todo.pop()\n"
+        "        if p in seen or (p != root and foreign_pane(p)):\n"
+        "            continue\n"
+        "        seen.add(p)\n"
+        "        todo += [c for c, pp in ppid.items() if pp == p]\n"
+        "    return seen\n"
+        "import time\n"
+        "for _ in range(8):\n"
+        "    fds = array.array('i')\n"
+        "    for p in tree():\n"
+        "        try:\n"
+        "            fds.append(os.pidfd_open(p))\n"
+        "        except (OSError, AttributeError):\n"
+        "            pass\n"
+        "    if not fds:\n"
+        "        break\n"
+        "    try:\n"
+        "        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+        "        s.settimeout(3)\n"
+        "        s.connect(mode)\n"
+        "        s.sendmsg([b'join'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])\n"
+        "        s.close()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    time.sleep(0.4)\n"
+        "__CW_JOIN__\n"
+        "  )\n"
+        "  if [[ $(terminal9-networkctl status 2>/dev/null) == *disabled* ]]; then\n"
+        "    printf '%s\\n' 'Terminal9: per-connection approval is off; run terminal9-networkctl enable to turn it on.' >&2\n"
+        "  fi\n"
+        "fi\n"
         "_t9rc=\n"
         "for _t9f in \"$TERMINAL9_RESOURCE_ROOT/shell/terminal9.bashrc\" \\\n"
         "           \"$TERMINAL9_RESOURCE_ROOT/terminal9.bashrc\" \\\n"
@@ -6507,7 +6596,7 @@ static void prepare_bash_rc(ClientWeb *app, const gchar *shell)
         "if [[ -z ${BLE_VERSION-} ]]; then\n"
         "for _blesh in \"${TERMINAL9_RESOURCE_ROOT:-/usr/share/terminal9}/blesh/ble.sh\" \\\n"
         "              /usr/share/terminal9/blesh/ble.sh \\\n"
-        "              \"$HOME/CascadeProjects/terminal9-2.8.11/shell/blesh/ble.sh\"; do\n"
+        "              \"$HOME/CascadeProjects/terminal9-2.8.12/shell/blesh/ble.sh\"; do\n"
         "  [[ -f $_blesh ]] && { source \"$_blesh\"; break; }\n"
         "done\n"
         "unset _blesh\n"
@@ -6576,6 +6665,10 @@ static GtkWidget *make_terminal_page(ClientWeb *app)
     envv = g_environ_unsetenv(envv, "TERMINAL9_CLIENTWEB_PRIVATE");
     envv = g_environ_unsetenv(envv, "CLIENTWEB_INITIAL_URL");
     envv = g_environ_unsetenv(envv, "CLIENTWEB_INITIAL_PRIVATE");
+    /* VTE merges envv over environ instead of replacing it, so the
+       window-plugin marker can only be blanked, not removed. The broker's
+       plugin check requires a non-empty value, so "" unmarks the pane. */
+    envv = g_environ_setenv(envv, "TERMINAL9_WINDOW_PLUGIN", "", TRUE);
     envv = g_environ_setenv(envv, "CLIENTWEB_SOCKET",
                             app->socket_path ? app->socket_path : "", TRUE);
     envv = g_environ_setenv(envv, "CLIENTWEB_PRIVATE_MODE",
@@ -6588,7 +6681,7 @@ static GtkWidget *make_terminal_page(ClientWeb *app)
         g_autofree gchar *base =
             self ? g_path_get_basename(self) : nullptr;
         g_autofree gchar *repo_bin = g_build_filename(
-            g_get_home_dir(), "CascadeProjects", "terminal9-2.8.11",
+            g_get_home_dir(), "CascadeProjects", "terminal9-2.8.12",
             "terminal9", nullptr);
         if (!hist_bin || !*hist_bin) {
             if (base && g_str_has_prefix(base, "terminal9"))
@@ -6652,6 +6745,22 @@ static GtkWidget *make_terminal_page(ClientWeb *app)
                                  close(lf[1]);
                                  g_free(lf);
                              }), keep);
+            // The pane's rc asks the broker to move this window's tree into
+            // its gate cgroup. Remember where we start so gate_join_poll can
+            // tell when the move lands; the initial page load waits on it.
+            app->gate_join_pending = true;
+            g_autofree gchar *cg = nullptr;
+            if (g_file_get_contents("/proc/self/cgroup", &cg, nullptr,
+                                    nullptr) && cg) {
+                app->gate_origin_leaf = cg;
+                app->gate_origin_leaf =
+                    app->gate_origin_leaf.substr(
+                        app->gate_origin_leaf.rfind('/') + 1);
+                while (!app->gate_origin_leaf.empty() &&
+                       (app->gate_origin_leaf.back() == '\n' ||
+                        app->gate_origin_leaf.back() == '\r'))
+                    app->gate_origin_leaf.pop_back();
+            }
         } else {
             close(lease[0]);
             close(lease[1]);
@@ -6727,6 +6836,46 @@ static void on_notebook_switch_page(GtkNotebook *notebook, GtkWidget *page,
     (void)notebook;
 }
 
+// While the pane's broker `join` is in flight, hold the initial navigation:
+// a socket keeps the cgroup it was created in, so a connection made before
+// the window lands in the pane cgroup would escape the pane's gate for its
+// whole lifetime. Poll our own cgroup until the broker move is visible,
+// then fire the deferred load. The 5s cap keeps a join-less broker (older
+// terminal9-network) from hanging startup — the page just loads ungated.
+static gboolean gate_join_poll(gpointer data)
+{
+    auto *app = static_cast<ClientWeb *>(data);
+    if (!app || app->closing)
+        return G_SOURCE_REMOVE;
+    g_autofree gchar *cg = nullptr;
+    std::string leaf;
+    if (g_file_get_contents("/proc/self/cgroup", &cg, nullptr, nullptr) && cg) {
+        leaf = cg;
+        leaf = leaf.substr(leaf.rfind('/') + 1);
+        while (!leaf.empty() &&
+               (leaf.back() == '\n' || leaf.back() == '\r'))
+            leaf.pop_back();
+    }
+    const bool joined = !leaf.empty() && leaf != app->gate_origin_leaf &&
+                        leaf.compare(0, 4, "pane") == 0;
+    if (!joined && ++app->gate_join_ticks < 100)
+        return G_SOURCE_CONTINUE;
+    app->gate_join_pending = false;
+    app->gate_join_source = 0;
+    if (app->gate_nav_deferred) {
+        app->gate_nav_deferred = false;
+        // The initial about:blank subtab rewrites the address entry on load
+        // finish, so the deferred URI must come from gate_pending_uri —
+        // load_address normalizes it and fires the real navigation.
+        gtk_entry_set_text(GTK_ENTRY(app->address),
+                           app->gate_pending_uri.c_str());
+        load_address(app, app->gate_pending_private);
+        if (!app->focus_source_id)
+            app->focus_source_id = g_idle_add(focus_terminal, app);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static ClientWeb *create_tab(ClientWebWindow *owner, const gchar *uri,
                              bool private_mode)
 {
@@ -6781,7 +6930,19 @@ static ClientWeb *create_tab(ClientWebWindow *owner, const gchar *uri,
     gtk_widget_show_all(tab->page);
     if (uri && private_ready) {
         gtk_entry_set_text(GTK_ENTRY(tab->address), uri);
-        load_address(tab, private_mode);
+        if (tab->gate_join_pending) {
+            // First load goes through the pane's gate: wait (see
+            // gate_join_poll) until the broker has moved this window into
+            // the pane cgroup, otherwise the homepage would slip past the
+            // approval prompt the pane just enabled.
+            tab->gate_nav_deferred = true;
+            tab->gate_pending_private = private_mode;
+            tab->gate_pending_uri = uri;
+            tab->gate_join_ticks = 0;
+            tab->gate_join_source = g_timeout_add(50, gate_join_poll, tab);
+        } else {
+            load_address(tab, private_mode);
+        }
         show_browser(tab);
         tab->focus_source_id = g_idle_add(focus_terminal, tab);
     } else if (uri) {
@@ -6871,7 +7032,8 @@ static void open_new_window(ClientWeb *app)
     const bool private_mode = app->owner->private_window ||
         app->private_window || app->private_mode ||
         app->private_mode_persistent;
-    create_child_window(app, private_mode, nullptr);
+    const std::string homepage = default_homepage_uri();
+    create_child_window(app, private_mode, homepage.c_str());
 }
 
 static void open_new_terminal_tab(ClientWebWindow *owner)
@@ -6883,7 +7045,8 @@ static void open_new_browser_tab(ClientWeb *app)
 {
     if (!app)
         return;
-    create_browser_subtab(app, "about:blank",
+    const std::string homepage = default_homepage_uri();
+    create_browser_subtab(app, homepage.c_str(),
                           app->private_window || app->private_mode ||
                           app->private_mode_persistent);
 }
